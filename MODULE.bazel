@@ -50,7 +50,7 @@ bazel_dep(name = "rules_cc", version = "0.2.29")
 bazel_dep(name = "rules_java", version = "9.9.0")
 bazel_dep(name = "rules_jvm_external", version = "7.2")
 bazel_dep(name = "rules_license", version = "1.0.0")
-bazel_dep(name = "rules_oci", version = "2.3.5")
+bazel_dep(name = "rules_img", version = "0.2.9")
 bazel_dep(name = "rules_pkg", version = "1.3.0")
 
 # Test dependencies
@@ -220,39 +220,24 @@ use_repo(
     "unpinned_buildfarm_maven",
 )
 
-oci = use_extension("@rules_oci//oci:extensions.bzl", "oci")
+pull = use_repo_rule("@rules_img//img:pull.bzl", "pull")
 
 # Server base image
-oci.pull(
+pull(
     name = "amazon_corretto_java_image_base",
     digest = "sha256:c846698de3d37ba3d6652d469bc3bcef46d9ce84148dcdea574a07c5ff3baf17",
-    image = "index.docker.io/library/amazoncorretto",
-    platforms = [
-        "linux/amd64",
-        "linux/arm64/v8",
-    ],
+    registry = "index.docker.io",
+    repository = "library/amazoncorretto",
     tag = "21",
 )
 
 # Worker base image
-oci.pull(
-    name = "ubuntu_noble",  # aka 24
+pull(
+    name = "ubuntu_noble",
     digest = "sha256:0544678075c4514d221ece69297c598010e0a49448bd952e18a51c23838ffe8b",
-    image = "index.docker.io/bazelbuild/buildfarm-worker-base",
-    platforms = [
-        "linux/amd64",
-        "linux/arm64",
-    ],
+    registry = "index.docker.io",
+    repository = "bazelbuild/buildfarm-worker-base",
     tag = "noble",
-)
-use_repo(
-    oci,
-    "amazon_corretto_java_image_base",
-    "amazon_corretto_java_image_base_linux_amd64",
-    "amazon_corretto_java_image_base_linux_arm64_v8",
-    "ubuntu_noble",
-    "ubuntu_noble_linux_amd64",
-    "ubuntu_noble_linux_arm64",
 )
 
 build_deps = use_extension("//:extensions.bzl", "build_deps")
