@@ -63,6 +63,7 @@ import build.buildfarm.common.InputStreamFactory;
 import build.buildfarm.common.Time;
 import build.buildfarm.common.Write;
 import build.buildfarm.common.Write.CompleteWrite;
+import build.buildfarm.common.WritesHelper;
 import build.buildfarm.common.ZstdCompressingInputStream;
 import build.buildfarm.common.ZstdDecompressingOutputStream;
 import build.buildfarm.common.ZstdDecompressingOutputStream.FixedBufferPool;
@@ -86,6 +87,8 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.hash.HashingOutputStream;
 import com.google.common.io.ByteStreams;
+import com.google.common.util.concurrent.FutureCallback;
+import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
 import com.google.common.util.concurrent.UncheckedExecutionException;
@@ -1929,13 +1932,6 @@ public abstract class CASFileCache implements ContentAddressableStorage {
     }
   }
 
-  // clears the interrupted status
-  private static boolean causedByInterrupted(Exception e) {
-    return Thread.interrupted()
-        || e.getCause() instanceof InterruptedException
-        || e instanceof ClosedByInterruptException;
-  }
-
   protected Entry safeStorageInsertion(String key, Entry entry) {
     Lock lock;
     try {
@@ -2012,54 +2008,57 @@ public abstract class CASFileCache implements ContentAddressableStorage {
                 + e.referenceCount
                 + " references");
       }
-      boolean interrupted = false;
       FileEntryKey fileEntryKey = null;
+      boolean interrupted = false;
       if (!e.key.endsWith("_dir")) {
         fileEntryKey = parseFileEntryKey(e.key, e.size);
         if (fileEntryKey == null) {
           log.log(Level.SEVERE, format("error parsing expired key %s", e.key));
         } else {
-          try {
-            expireEntryFallback(fileEntryKey);
-          } catch (IOException ioEx) {
-            interrupted = causedByInterrupted(ioEx);
-          }
+          interrupted = expireEntryFallback(fileEntryKey);
+          // Keep an interrupt from the upload pending until local eviction cleanup has finished.
+          interrupted = Thread.interrupted() || interrupted;
+        }
+      }
+      try {
+        if (fileEntryKey != null) {
           invalidateWrite(fileEntryKey.digest());
         }
-      }
-      // Reuse the parsed blob digest where we have one; recover it from a `_dir` key otherwise.
-      Digest digest = fileEntryKey != null ? fileEntryKey.digest() : entryDigest(e.key, e.size);
-      Entry removedEntry = safeStorageRemoval(digest, e.key);
-      // reference compare on purpose
-      if (removedEntry == e) {
-        ListenableFuture<Entry> entryFuture = dischargeEntryFuture(e, service);
-        if (interrupted) {
-          Thread.currentThread().interrupt();
+        // Reuse the parsed blob digest where we have one; recover it from a `_dir` key otherwise.
+        Digest digest = fileEntryKey != null ? fileEntryKey.digest() : entryDigest(e.key, e.size);
+        Entry removedEntry = safeStorageRemoval(digest, e.key);
+        // reference compare on purpose
+        if (removedEntry == e) {
+          return dischargeEntryFuture(e, service);
         }
-        return entryFuture;
-      }
-      if (removedEntry == null) {
-        log.log(Level.SEVERE, format("entry %s was already removed during expiration", e.key));
-        if (e.isLinked()) {
-          log.log(Level.SEVERE, format("removing spuriously non-existent entry %s", e.key));
-          e.unlink();
-          unreferencedEntryCount--;
+        if (removedEntry == null) {
+          log.log(Level.SEVERE, format("entry %s was already removed during expiration", e.key));
+          if (e.isLinked()) {
+            log.log(Level.SEVERE, format("removing spuriously non-existent entry %s", e.key));
+            e.unlink();
+            unreferencedEntryCount--;
+          } else {
+            log.log(
+                Level.SEVERE,
+                format(
+                    "spuriously non-existent entry %s was somehow unlinked, should not appear"
+                        + " again",
+                    e.key));
+          }
         } else {
           log.log(
               Level.SEVERE,
-              format(
-                  "spuriously non-existent entry %s was somehow unlinked, should not appear again",
-                  e.key));
+              "removed entry %s did not match last unreferenced entry, restoring it",
+              e.key);
+          storage.put(e.key, removedEntry);
         }
-      } else {
-        log.log(
-            Level.SEVERE,
-            "removed entry %s did not match last unreferenced entry, restoring it",
-            e.key);
-        storage.put(e.key, removedEntry);
+      } finally {
+        if (interrupted) {
+          Thread.currentThread().interrupt();
+        }
       }
       // possibly delegated, but no removal, if we're interrupted, abort loop
-      if (interrupted || Thread.currentThread().isInterrupted()) {
+      if (Thread.currentThread().isInterrupted()) {
         throw new InterruptedException();
       }
     }
@@ -2992,34 +2991,64 @@ public abstract class CASFileCache implements ContentAddressableStorage {
         write);
   }
 
-  private void expireEntryFallback(FileEntryKey fileEntryKey) throws IOException {
-    if (delegate != null) {
-      Write write =
+  private boolean expireEntryFallback(FileEntryKey fileEntryKey) {
+    if (delegate == null) {
+      return false;
+    }
+    Write write;
+    try {
+      write =
           delegate.getWrite(
               Compressor.Value.IDENTITY,
               fileEntryKey.digest(),
               UUID.randomUUID(),
               RequestMetadata.getDefaultInstance());
-      if (write != null) {
-        performCopy(write, fileEntryKey.digest(), fileEntryKey.key());
-      }
+    } catch (EntryLimitException e) {
+      log.log(
+          Level.SEVERE,
+          format("error opening delegate write for expired entry %s", fileEntryKey.key()),
+          e);
+      return false;
     }
+    return write != null && performCopy(write, fileEntryKey.digest(), fileEntryKey.key());
   }
 
-  private void performCopy(Write write, Digest digest, String key) throws IOException {
-    try (OutputStream out = write.getOutput(1, MINUTES, () -> {});
-        InputStream in = Files.newInputStream(getPath(digest, key))) {
-      ByteStreams.copy(in, out);
-    } catch (IOException ioEx) {
-      boolean interrupted = causedByInterrupted(ioEx);
-      if (interrupted || !write.isComplete()) {
-        write.reset();
-        log.log(Level.SEVERE, format("error delegating expired entry %s", key), ioEx);
-        if (interrupted) {
-          Thread.currentThread().interrupt();
-        }
-        throw ioEx;
+  /**
+   * Starts the copy and returns whether the upload already reports an interruption. The eviction
+   * loop defers that interruption until local cleanup is complete. The callback logs later upload
+   * failures independently of eviction.
+   */
+  private boolean performCopy(Write write, Digest digest, String key) {
+    // We need to synchronously open the InputStream for streamIntoWriteFuture because
+    // safeStorageRemoval unlinks the file right after this function returns.
+    ListenableFuture<Long> future =
+        WritesHelper.streamIntoWriteFuture(
+            () -> Files.newInputStream(getPath(digest, key)), write, digest, 1, MINUTES);
+    boolean interrupted = false;
+    if (future.isDone()) {
+      try {
+        Futures.getDone(future);
+      } catch (ExecutionException e) {
+        Throwable cause = e.getCause();
+        interrupted =
+            cause instanceof InterruptedException
+                || cause instanceof ClosedByInterruptException
+                || (cause instanceof IOException
+                    && cause.getCause() instanceof InterruptedException);
       }
     }
+    Futures.addCallback(
+        future,
+        new FutureCallback<>() {
+          @Override
+          public void onSuccess(Long committedSize) {}
+
+          @Override
+          public void onFailure(Throwable t) {
+            log.log(Level.SEVERE, format("error delegating expired entry %s", key), t);
+          }
+        },
+        directExecutor());
+    return interrupted;
   }
 }

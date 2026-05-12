@@ -135,6 +135,7 @@ class CASFileCacheTest {
   private ExecutorService expireService;
 
   private ConcurrentMap<String, Entry> storage;
+  private final AtomicReference<Boolean> interruptedDuringDischarge = new AtomicReference<>();
 
   protected CASFileCacheTest(Path fileSystemRoot) {
     this.root = fileSystemRoot.resolve("cache");
@@ -194,7 +195,14 @@ class CASFileCacheTest {
               }
               checkArgument(compressor == Compressor.Value.IDENTITY);
               return content.substring((int) offset).newInput();
-            });
+            }) {
+          @Override
+          protected ListenableFuture<Entry> dischargeEntryFuture(
+              Entry entry, ExecutorService service) {
+            interruptedDuringDischarge.set(Thread.currentThread().isInterrupted());
+            return super.dischargeEntryFuture(entry, service);
+          }
+        };
     // do this so that we can remove the cache root dir
     fileCache.initializeRootDirectory();
     // Force a known block size so tests are more hermetic and don't depend on the host filesystem
@@ -1361,21 +1369,16 @@ class CASFileCacheTest {
     // set the delegate to throw interrupted on write output creation
     Write interruptingWrite =
         new UnsupportedWrite() {
-          boolean canReset = false;
+          @Override
+          public boolean isComplete() {
+            return false;
+          }
 
           @Override
           public FeedbackOutputStream getOutput(
               long offset, long deadlineAfter, TimeUnit deadlineAfterUnits, Runnable onReadyHandler)
               throws IOException {
-            canReset = true;
             throw new IOException(new InterruptedException());
-          }
-
-          @Override
-          public void reset() {
-            if (!canReset) {
-              throw new UnsupportedOperationException();
-            }
           }
         };
     when(delegate.getWrite(
@@ -1385,16 +1388,11 @@ class CASFileCacheTest {
             any(RequestMetadata.class)))
         .thenReturn(interruptingWrite);
 
-    // FIXME we should have a guarantee that we did not iterate over another expiration
-    InterruptedException sequenceException = null;
-    try {
-      fileCache.put(new Blob(ByteString.copyFromUtf8("Hello, World"), DIGEST_UTIL));
-      fail("should not get here");
-    } catch (InterruptedException e) {
-      sequenceException = e;
-    }
-    assertThat(sequenceException).isNotNull();
+    assertThrows(
+        InterruptedException.class,
+        () -> fileCache.put(new Blob(ByteString.copyFromUtf8("Hello, World"), DIGEST_UTIL)));
 
+    assertThat(interruptedDuringDischarge.get()).isFalse();
     verify(delegate, times(1))
         .getWrite(
             eq(Compressor.Value.IDENTITY),
@@ -1402,6 +1400,10 @@ class CASFileCacheTest {
             any(UUID.class),
             any(RequestMetadata.class));
     assertThat(storage).isEmpty();
+    String expiringKey = fileCache.getKey(expiringDigest, /* isExecutable= */ false);
+    assertThat(Files.exists(fileCache.getPath(expiringDigest, expiringKey))).isFalse();
+    assertThat(Files.exists(fileCache.getRemovingPath(expiringDigest, expiringKey))).isFalse();
+    assertThat(fileCache.size()).isEqualTo(0);
   }
 
   @Test
