@@ -157,6 +157,19 @@ class DirectoryEntryCFCTest {
     Directories.remove(root, fileStore);
   }
 
+  private void evictDirectory(Digest digest) throws IOException, InterruptedException {
+    ListenableFuture<Entry> discharge;
+    fileCache.lruLock.lock();
+    try {
+      Entry entry = storage.remove(fileCache.getDirectoryKey(digest));
+      discharge = fileCache.dischargeEntryFuture(entry, expireService);
+    } finally {
+      fileCache.lruLock.unlock();
+    }
+    getInterruptiblyOrIOException(discharge);
+    Directories.remove(fileCache.getDirectoryPath(digest), Files.getFileStore(root));
+  }
+
   @Test
   public void completedDirectoryFetchCanBeRepeatedAfterRemoval() throws Exception {
     ByteString content = ByteString.copyFromUtf8("cached input");
@@ -173,15 +186,12 @@ class DirectoryEntryCFCTest {
         ImmutableMap.of(DigestUtil.toDigest(digest), directory);
     ExecutorService synchronous = newDirectExecutorService();
     try {
-      Path path =
-          getInterruptiblyOrIOException(fileCache.putDirectory(digest, index, synchronous)).path();
+      getInterruptiblyOrIOException(fileCache.putDirectory(digest, index, synchronous));
       fileCache.decrementReferences(
           ImmutableList.of(),
           ImmutableList.of(DigestUtil.toDigest(digest)),
           DIGEST_UTIL.getDigestFunction());
-      Entry entry = storage.remove(fileCache.getDirectoryKey(digest));
-      getInterruptiblyOrIOException(fileCache.dischargeEntryFuture(entry, synchronous));
-      Directories.remove(path, Files.getFileStore(root));
+      evictDirectory(digest);
       Path refetched =
           getInterruptiblyOrIOException(fileCache.putDirectory(digest, index, synchronous)).path();
       assertThat(Files.readAllBytes(refetched.resolve("file"))).isEqualTo(content.toByteArray());
@@ -243,19 +253,12 @@ class DirectoryEntryCFCTest {
     owner.addListener(
         () -> {
           try {
-            Path path = getInterruptiblyOrIOException(owner).path();
+            getInterruptiblyOrIOException(owner);
             fileCache.decrementReferences(
                 ImmutableList.of(),
                 ImmutableList.of(DigestUtil.toDigest(digest)),
                 DIGEST_UTIL.getDigestFunction());
-            Entry entry = storage.remove(fileCache.getDirectoryKey(digest));
-            ExecutorService synchronous = newDirectExecutorService();
-            try {
-              getInterruptiblyOrIOException(fileCache.dischargeEntryFuture(entry, synchronous));
-            } finally {
-              synchronous.shutdown();
-            }
-            Directories.remove(path, Files.getFileStore(root));
+            evictDirectory(digest);
           } catch (Exception e) {
             throw new AssertionError(e);
           }
@@ -267,12 +270,12 @@ class DirectoryEntryCFCTest {
     }
     Path path = getInterruptiblyOrIOException(follower).path();
     assertThat(Files.readAllBytes(path.resolve("file"))).isEqualTo(content.toByteArray());
-    assertThat(storage.get(fileCache.getDirectoryKey(digest)).referenceCount).isEqualTo(1);
+    assertThat(storage.get(fileCache.getDirectoryKey(digest)).refCount()).isEqualTo(1);
     fileCache.decrementReferences(
         ImmutableList.of(),
         ImmutableList.of(DigestUtil.toDigest(digest)),
         DIGEST_UTIL.getDigestFunction());
-    assertThat(storage.get(fileCache.getDirectoryKey(digest)).referenceCount).isEqualTo(0);
+    assertThat(storage.get(fileCache.getDirectoryKey(digest)).refCount()).isEqualTo(0);
   }
 
   @Test
@@ -305,17 +308,17 @@ class DirectoryEntryCFCTest {
     assertThat(getInterruptiblyOrIOException(owner).path())
         .isEqualTo(getInterruptiblyOrIOException(follower).path());
     Entry entry = storage.get(fileCache.getDirectoryKey(digest));
-    assertThat(entry.referenceCount).isEqualTo(2);
+    assertThat(entry.refCount()).isEqualTo(2);
     fileCache.decrementReferences(
         ImmutableList.of(),
         ImmutableList.of(DigestUtil.toDigest(digest)),
         DIGEST_UTIL.getDigestFunction());
-    assertThat(entry.referenceCount).isEqualTo(1);
+    assertThat(entry.refCount()).isEqualTo(1);
     fileCache.decrementReferences(
         ImmutableList.of(),
         ImmutableList.of(DigestUtil.toDigest(digest)),
         DIGEST_UTIL.getDigestFunction());
-    assertThat(entry.referenceCount).isEqualTo(0);
+    assertThat(entry.refCount()).isEqualTo(0);
   }
 
   @Test
@@ -353,7 +356,7 @@ class DirectoryEntryCFCTest {
       assertThat(result.isMissed()).isFalse();
       assertThat(Files.readAllBytes(result.path().resolve("file")))
           .isEqualTo(content.toByteArray());
-      assertThat(storage.get(concurrentCache.getDirectoryKey(digest)).referenceCount).isEqualTo(2);
+      assertThat(storage.get(concurrentCache.getDirectoryKey(digest)).refCount()).isEqualTo(2);
     } finally {
       synchronous.shutdown();
     }
