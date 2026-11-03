@@ -53,6 +53,8 @@ import build.bazel.remote.execution.v2.SymlinkNode;
 import build.bazel.remote.execution.v2.Tree;
 import build.buildfarm.ac.ActionCache;
 import build.buildfarm.cas.ContentAddressableStorage;
+import build.buildfarm.cas.FastCDCChunker;
+import build.buildfarm.cas.RepMaxCDCChunker;
 import build.buildfarm.common.CasIndexResults;
 import build.buildfarm.common.DigestUtil;
 import build.buildfarm.common.DigestUtil.ActionKey;
@@ -1194,5 +1196,31 @@ public class NodeInstanceTest {
         .hasCauseThat()
         .hasMessageThat()
         .isEqualTo("Unsupported or unrecognized SSL message (https://mirror.example.com:8443)");
+  }
+
+  @Test
+  public void repMaxCdcUsesRepMaxCDCChunkerAndMinimumBlobSize() {
+    NodeInstance instance = new DummyServerInstance();
+
+    assertThat(
+            instance.createBlobChunker(
+                build.bazel.remote.execution.v2.ChunkingFunction.Value.REP_MAX_CDC,
+                DIGEST_UTIL,
+                ByteString.EMPTY.newInput()))
+        .isInstanceOf(RepMaxCDCChunker.class);
+    assertThat(
+            instance.createBlobChunker(
+                build.bazel.remote.execution.v2.ChunkingFunction.Value.FAST_CDC_2020,
+                DIGEST_UTIL,
+                ByteString.EMPTY.newInput()))
+        .isInstanceOf(FastCDCChunker.class);
+    assertThat(
+            instance.getMinimumBlobSize(
+                build.bazel.remote.execution.v2.ChunkingFunction.Value.REP_MAX_CDC))
+        .isEqualTo(512 * 1024L);
+    assertThat(
+             instance.getMinimumBlobSize(
+                 build.bazel.remote.execution.v2.ChunkingFunction.Value.FAST_CDC_2020))
+         .isEqualTo(2 * 1024 * 1024L);
   }
 }
