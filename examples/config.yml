@@ -120,6 +120,18 @@ worker:
   operationPollPeriod: 1
   dequeueMatchSettings:
     allowUnmatched: false
+  acs:
+  - type: FILESYSTEM
+    path: "ac.txt"
+    maxEntries: 1000000
+    saveIntervalSecs: 600
+    digestFunction: SHA256
+  - type: BACKPLANE
+    maxLocalCacheSize 1000000
+  #- type: GRPC
+  #  target: "grpc://host:port"
+  #  readOnly: false
+  #  instanceName: ""
   storages:
   - type: FILESYSTEM
     path: cache
