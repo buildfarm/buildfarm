@@ -21,6 +21,7 @@ java_library(
         "//src/main/java/build/buildfarm/shard",
         "//src/main/java/build/buildfarm/shard/ac",
         "//src/main/java/build/buildfarm/shard/backplane",
+        "//src/main/java/build/buildfarm/stub/ac",
         "//src/main/java/build/buildfarm/worker/resources",
         "//src/main/protobuf/build/buildfarm/v1test:buildfarm_java_proto",
         "@buildfarm_maven//:com_github_ben_manes_caffeine_caffeine",
@@ -41,6 +42,7 @@ java_library(
         "@buildfarm_maven//:org_projectlombok_lombok",
         "@buildfarm_maven//:redis_clients_jedis",
         "@googleapis//google/rpc:rpc_java_proto",
+        "@remoteapis//build/bazel/remote/execution/v2:remote_execution_java_grpc",
         "@remoteapis//build/bazel/remote/execution/v2:remote_execution_java_proto",
     ],
 )

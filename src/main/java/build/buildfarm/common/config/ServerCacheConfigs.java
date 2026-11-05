@@ -58,5 +58,5 @@ public class ServerCacheConfigs {
    * @brief The max number of entries that the action cache will hold.
    * @details This will not dictate the max memory used.
    */
-  private long actionCacheMaxEntries = 1_000_000;
+  private int actionCacheMaxEntries = 1_000_000;
 }
