@@ -16,7 +16,7 @@
     "com.github.jnr:jnr-constants": -70294606,
     "com.github.jnr:jnr-ffi": -1669186116,
     "com.github.jnr:jnr-posix": -660948253,
-    "com.github.luben:zstd-jni": -1892357453,
+    "com.github.luben:zstd-jni": -795188158,
     "com.github.oshi:oshi-core": -1600608347,
     "com.github.pcj:google-options": -562301404,
     "com.github.serceman:jnr-fuse": 40392477,
@@ -131,7 +131,7 @@
     "com.github.jnr:jnr-posix": -498112814,
     "com.github.jnr:jnr-x86asm": 1097235222,
     "com.github.kevinstern:software-and-algorithms": -863567887,
-    "com.github.luben:zstd-jni": 1267955464,
+    "com.github.luben:zstd-jni": -1615716184,
     "com.github.oshi:oshi-common": 446254739,
     "com.github.oshi:oshi-core": 1853479862,
     "com.github.pcj:google-options": -918604326,
@@ -464,9 +464,9 @@
     },
     "com.github.luben:zstd-jni": {
       "shasums": {
-        "jar": "95506ee277e830852658b65713b714262a6171121c7e45f09300eb109f44a038"
+        "jar": "07fe8156007e68217b737b75845af1d6b2a987d789ada966b1c311ba2a1c679b"
       },
-      "version": "1.5.7-28"
+      "version": "1.6.0-1"
     },
     "com.github.oshi:oshi-common": {
       "shasums": {
