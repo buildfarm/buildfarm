@@ -35,7 +35,7 @@ diff --git a/grpc_java_plugin_extension.bzl b/grpc_java_plugin_extension.bzl
 new file mode 100644
 --- /dev/null
 +++ b/grpc_java_plugin_extension.bzl
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,58 @@
 +"""Fetch the published protoc-gen-grpc-java executable for the execution host."""
 +
 +_VERSION = "1.85.0"
@@ -60,6 +60,7 @@ new file mode 100644
 +    "amd64-mac os x": ("osx-x86_64", "09a50d9c4b1415e53737ccee5e3fbba4ba3656d3b986a883ef6c7381264d2019"),
 +    "amd64-windows": ("windows-x86_64", "c31e6e40033800789ba779e261703d2a5909fbd8dcff2cf115f00bec2863c21d"),
 +    "amd64-windows server 2022": ("windows-x86_64", "c31e6e40033800789ba779e261703d2a5909fbd8dcff2cf115f00bec2863c21d"),
++    "amd64-windows server 2025": ("windows-x86_64", "c31e6e40033800789ba779e261703d2a5909fbd8dcff2cf115f00bec2863c21d"),
 +}
 +
 +def _grpc_java_plugin_repo_impl(rctx):
