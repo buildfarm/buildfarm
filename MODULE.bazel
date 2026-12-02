@@ -237,7 +237,7 @@ oci.pull(
 # Worker base image
 oci.pull(
     name = "ubuntu_noble",  # aka 24
-    digest = "sha256:976329a520ee1f9ec08d8c827dc76f94ebd18c1aff407c78d73194e28ff7e658",
+    digest = "sha256:e0f6a2449ca09690a71c8eb76d4f57386a773f893b22880fa886631327b548a7",
     image = "index.docker.io/bazelbuild/buildfarm-worker-base",
     platforms = [
         "linux/amd64",
