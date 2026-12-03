@@ -1,10 +1,10 @@
-// Copyright 2025 The Buildfarm Authors. All rights reserved.
+// Copyright 2026 The Buildfarm Authors. All rights reserved.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
-//    http://www.apache.org/licenses/LICENSE-2.0
+//    https://www.apache.org/licenses/LICENSE-2.0
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -388,7 +388,12 @@ public class LeaderElection implements Closeable {
    * @return true if resignation was successful, false if not currently leader
    */
   public boolean resignLeadership(UnifiedJedis jedis, String electionKey) {
-    if (closed.get()) {
+    return resignLeadership(jedis, electionKey, false);
+  }
+
+  private boolean resignLeadership(
+      UnifiedJedis jedis, String electionKey, boolean allowWhenClosed) {
+    if (closed.get() && !allowWhenClosed) {
       return false;
     }
 
@@ -494,14 +499,11 @@ public class LeaderElection implements Closeable {
     if (closed.compareAndSet(false, true)) {
       log.info(String.format("Closing LeaderElection for node '%s'", nodeId));
 
-      // Stop renewal task
-      renewalExecutor.shutdown();
-
       // Resign all active leaderships
       activeElections.forEach(
           (electionKey, state) -> {
             try {
-              resignLeadership(state.jedis, electionKey);
+              resignLeadership(state.jedis, electionKey, true);
             } catch (Exception e) {
               log.warning(
                   String.format(
@@ -509,6 +511,10 @@ public class LeaderElection implements Closeable {
                       electionKey, e.getMessage()));
             }
           });
+
+      // Stop renewal after all leadership-loss callbacks have been submitted. shutdown() allows
+      // those already-submitted callbacks to complete before awaitTermination returns.
+      renewalExecutor.shutdown();
 
       // Wait for executor shutdown
       try {
