@@ -20,7 +20,6 @@ import static build.buildfarm.common.Actions.asExecutionStatus;
 import static build.buildfarm.common.Actions.isRetriable;
 import static build.buildfarm.common.Claim.Stage.REPORT_RESULT_STAGE;
 import static java.lang.String.format;
-import static java.util.concurrent.TimeUnit.MICROSECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
 
 import build.bazel.remote.execution.v2.ExecuteResponse;
@@ -28,7 +27,6 @@ import build.bazel.remote.execution.v2.ExecutedActionMetadata;
 import build.buildfarm.common.DigestUtil;
 import build.buildfarm.common.DigestUtil.ActionKey;
 import build.buildfarm.v1test.Digest;
-import com.google.common.base.Stopwatch;
 import com.google.longrunning.Operation;
 import com.google.protobuf.Any;
 import com.google.protobuf.Timestamp;
@@ -39,6 +37,9 @@ import io.grpc.Deadline;
 import io.grpc.StatusException;
 import io.grpc.StatusRuntimeException;
 import io.grpc.protobuf.StatusProto;
+import io.opentelemetry.api.trace.Span;
+import io.opentelemetry.api.trace.StatusCode;
+import io.opentelemetry.context.Scope;
 import java.io.IOException;
 import java.nio.channels.ClosedByInterruptException;
 import java.util.concurrent.Executor;
@@ -68,59 +69,76 @@ class ResultReporter implements Runnable {
   public void run() {
     long stallUSecs = 0;
     String executionName = executionContext.queueEntry.getExecuteEntry().getOperationName();
-    Stopwatch stopwatch = Stopwatch.createStarted();
-    try {
-      stallUSecs = runInterruptibly(stopwatch);
-    } catch (InterruptedException e) {
-      /* we can be interrupted when the poller fails */
+    long startedAtNanos = System.nanoTime();
+    Span span =
+        PipelineSpan.start("buildfarm.pipeline.report_results", executionContext)
+            .setAttribute(
+                "buildfarm.report_result.deadline.seconds",
+                workerContext.getReportResultDeadline());
+    try (Scope ignored = span.makeCurrent()) {
       try {
-        owner.error().put(executionContext);
-      } catch (InterruptedException errorEx) {
-        log.log(Level.SEVERE, format("interrupted while erroring %s", executionName), errorEx);
-      } finally {
-        Thread.currentThread().interrupt();
-      }
-    } catch (Exception e) {
-      log.log(Level.WARNING, format("error while reporting results: %s", executionName), e);
-      try {
-        owner.error().put(executionContext);
-      } catch (InterruptedException errorEx) {
-        log.log(Level.SEVERE, format("interrupted while erroring %s", executionName), errorEx);
-      }
-      throw e;
-    } finally {
-      boolean wasInterrupted = Thread.interrupted();
-      // allow release to occur without interrupted state
-      try {
-        after(executionContext);
-      } finally {
-        executionContext.claim.release(REPORT_RESULT_STAGE);
-        owner.releaseResultReporter(
-            executionName, stopwatch.elapsed(MICROSECONDS), stallUSecs, success);
-        if (wasInterrupted) {
+        stallUSecs = runInterruptibly(startedAtNanos);
+      } catch (InterruptedException e) {
+        /* we can be interrupted when the poller fails */
+        try {
+          owner.error().put(executionContext);
+        } catch (InterruptedException errorEx) {
+          log.log(Level.SEVERE, format("interrupted while erroring %s", executionName), errorEx);
+        } finally {
           Thread.currentThread().interrupt();
         }
+      } catch (Exception e) {
+        span.setStatus(StatusCode.ERROR, e.getClass().getSimpleName());
+        span.recordException(e);
+        log.log(Level.WARNING, format("error while reporting results: %s", executionName), e);
+        try {
+          owner.error().put(executionContext);
+        } catch (InterruptedException errorEx) {
+          log.log(Level.SEVERE, format("interrupted while erroring %s", executionName), errorEx);
+        }
+        throw new RuntimeException(e);
+      } finally {
+        boolean wasInterrupted = Thread.interrupted();
+        // allow release to occur without interrupted state
+        try {
+          after(executionContext);
+        } finally {
+          executionContext.claim.release(REPORT_RESULT_STAGE);
+          owner.releaseResultReporter(
+              executionName, elapsedMicros(startedAtNanos), stallUSecs, success);
+          span.setAttribute("buildfarm.report_result.success", success);
+          span.setAttribute("buildfarm.report_result.duration.us", elapsedMicros(startedAtNanos));
+          span.setAttribute("buildfarm.report_result.stall.us", stallUSecs);
+          if (wasInterrupted) {
+            Thread.currentThread().interrupt();
+          }
+        }
       }
+    } finally {
+      span.end();
     }
   }
 
-  private long runInterruptibly(Stopwatch stopwatch) throws InterruptedException {
-    workerContext.resumePoller(
-        executionContext.poller,
-        "ReportResultStage",
-        executionContext.queueEntry,
-        EXECUTING,
-        Thread.currentThread()::interrupt,
-        Deadline.after(workerContext.getReportResultDeadline(), SECONDS),
-        pollerExecutor);
+  private long runInterruptibly(long startedAtNanos) throws Exception {
+    inSpan(
+        "buildfarm.report_result.resume_poller",
+        () ->
+            workerContext.resumePoller(
+                executionContext.poller,
+                "ReportResultStage",
+                executionContext.queueEntry,
+                EXECUTING,
+                Thread.currentThread()::interrupt,
+                Deadline.after(workerContext.getReportResultDeadline(), SECONDS),
+                pollerExecutor));
     try {
-      return reportPolled(stopwatch);
+      return reportPolled(startedAtNanos);
     } finally {
       executionContext.poller.pause();
     }
   }
 
-  private void putOperation(ExecutionContext executionContext) throws InterruptedException {
+  private void putOperation(ExecutionContext executionContext) throws Exception {
     Operation operation =
         executionContext.operation.toBuilder()
             .setMetadata(Any.pack(executionContext.metadata.build()))
@@ -128,7 +146,10 @@ class ResultReporter implements Runnable {
 
     boolean operationUpdateSuccess = false;
     try {
-      operationUpdateSuccess = workerContext.putOperation(operation);
+      operationUpdateSuccess =
+          inSpan(
+              "buildfarm.report_result.put_executing_operation",
+              () -> workerContext.putOperation(operation));
     } catch (IOException e) {
       log.log(Level.SEVERE, format("error putting operation %s", operation.getName()), e);
     }
@@ -141,7 +162,7 @@ class ResultReporter implements Runnable {
     }
   }
 
-  private long reportPolled(Stopwatch stopwatch) throws InterruptedException {
+  private long reportPolled(long startedAtNanos) throws Exception {
     String operationName = executionContext.operation.getName();
 
     ExecutedActionMetadata.Builder executedAction =
@@ -156,11 +177,14 @@ class ResultReporter implements Runnable {
     boolean blocklist = false;
     Digest actionDigest = executionContext.queueEntry.getExecuteEntry().getActionDigest();
     try {
-      workerContext.uploadOutputs(
-          actionDigest,
-          executionContext.executeResponse.getResultBuilder(),
-          executionContext.execDir,
-          executionContext.command);
+      inSpan(
+          "buildfarm.report_result.upload_outputs",
+          () ->
+              workerContext.uploadOutputs(
+                  actionDigest,
+                  executionContext.executeResponse.getResultBuilder(),
+                  executionContext.execDir,
+                  executionContext.command));
     } catch (StatusException | StatusRuntimeException e) {
       ExecuteResponse.Builder executeResponse = executionContext.executeResponse;
       if (executeResponse.getStatus().getCode() == Code.OK.getNumber()
@@ -204,11 +228,15 @@ class ResultReporter implements Runnable {
             && executeResponse.getResult().getExitCode() == 0)) {
       try {
         if (blocklist) {
-          workerContext.blocklistAction(actionDigest.getHash());
+          inSpan(
+              "buildfarm.report_result.blocklist_action",
+              () -> workerContext.blocklistAction(actionDigest.getHash()));
         } else {
-          workerContext.putActionResult(actionKey, executeResponse.getResult());
+          inSpan(
+              "buildfarm.report_result.put_action_result",
+              () -> workerContext.putActionResult(actionKey, executeResponse.getResult()));
         }
-      } catch (IOException e) {
+      } catch (IOException | StatusException e) {
         log.log(
             Level.SEVERE, String.format("error reporting action result for %s", operationName), e);
         return 0;
@@ -227,11 +255,15 @@ class ResultReporter implements Runnable {
     executionContext.poller.pause();
 
     try {
-      workerContext.unmergeExecution(actionKey);
-      if (!workerContext.putOperation(completedOperation)) {
+      inSpan(
+          "buildfarm.report_result.unmerge_execution",
+          () -> workerContext.unmergeExecution(actionKey));
+      if (!inSpan(
+          "buildfarm.report_result.put_completed_operation",
+          () -> workerContext.putOperation(completedOperation))) {
         return 0;
       }
-    } catch (IOException e) {
+    } catch (IOException | StatusException e) {
       log.log(
           Level.SEVERE,
           String.format("error reporting operation complete for %s", operationName),
@@ -240,18 +272,23 @@ class ResultReporter implements Runnable {
     }
     success = true;
 
-    long reportUSecs = stopwatch.elapsed(MICROSECONDS);
+    long reportUSecs = elapsedMicros(startedAtNanos);
     proceedToOutput(completedOperation);
-    return stopwatch.elapsed(MICROSECONDS) - reportUSecs;
+    return elapsedMicros(startedAtNanos) - reportUSecs;
   }
 
-  private void proceedToOutput(Operation completedExecution) throws InterruptedException {
+  private void proceedToOutput(Operation completedExecution) throws Exception {
     ExecutionContext completedExecutionContext =
         executionContext.toBuilder().setOperation(completedExecution).build();
-    boolean claimed = owner.output().claim(completedExecutionContext);
+    boolean claimed =
+        inSpan(
+            "buildfarm.report_result.claim_output",
+            () -> owner.output().claim(completedExecutionContext));
     if (claimed) {
       try {
-        owner.output().put(completedExecutionContext);
+        inSpan(
+            "buildfarm.report_result.put_output",
+            () -> owner.output().put(completedExecutionContext));
       } catch (InterruptedException e) {
         owner.output().release();
         throw e;
@@ -267,14 +304,61 @@ class ResultReporter implements Runnable {
 
   protected void after(ExecutionContext executionContext) {
     try {
-      workerContext.destroyExecDir(executionContext.execDir);
+      inSpan(
+          "buildfarm.report_result.destroy_exec_dir",
+          () -> workerContext.destroyExecDir(executionContext.execDir));
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
-    } catch (IOException e) {
+    } catch (IOException | StatusException e) {
       log.log(
           Level.SEVERE,
           String.format("error destroying exec dir %s", executionContext.execDir.toString()),
           e);
     }
+  }
+
+  @FunctionalInterface
+  private interface InterruptibleSupplier<T> {
+    T get() throws IOException, InterruptedException, StatusException;
+  }
+
+  private static <T> T inSpan(String name, InterruptibleSupplier<T> supplier)
+      throws IOException, InterruptedException, StatusException {
+    Span child =
+        io.opentelemetry.api.GlobalOpenTelemetry.getTracer("build.buildfarm.worker")
+            .spanBuilder(name)
+            .startSpan();
+    try (Scope ignored = child.makeCurrent()) {
+      return supplier.get();
+    } catch (IOException | InterruptedException | StatusException e) {
+      child.setStatus(StatusCode.ERROR, e.getClass().getSimpleName());
+      child.recordException(e);
+      throw e;
+    } catch (RuntimeException e) {
+      child.setStatus(StatusCode.ERROR, e.getClass().getSimpleName());
+      child.recordException(e);
+      throw e;
+    } finally {
+      child.end();
+    }
+  }
+
+  @FunctionalInterface
+  private interface InterruptibleRunnable {
+    void run() throws IOException, InterruptedException, StatusException;
+  }
+
+  private static void inSpan(String name, InterruptibleRunnable runnable)
+      throws IOException, InterruptedException, StatusException {
+    inSpan(
+        name,
+        () -> {
+          runnable.run();
+          return null;
+        });
+  }
+
+  private static long elapsedMicros(long startedAtNanos) {
+    return (System.nanoTime() - startedAtNanos) / 1_000;
   }
 }
