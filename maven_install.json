@@ -91,7 +91,7 @@
     "org.checkerframework:checker-qual": -980458168,
     "org.jetbrains:annotations": 989775437,
     "org.jspecify:jspecify": 2105307712,
-    "org.mockito:mockito-core": -466787559,
+    "org.mockito:mockito-core": 2031228378,
     "org.openjdk.jmh:jmh-core": 983716932,
     "org.openjdk.jmh:jmh-generator-annprocess": -1162360421,
     "org.projectlombok:lombok": 801552971,
@@ -233,8 +233,8 @@
     "joda-time:joda-time": 1418453875,
     "junit:junit": 712711302,
     "me.dinowernli:java-grpc-prometheus": -268396561,
-    "net.bytebuddy:byte-buddy": 19019616,
-    "net.bytebuddy:byte-buddy-agent": -140510687,
+    "net.bytebuddy:byte-buddy": -259669945,
+    "net.bytebuddy:byte-buddy-agent": 1544610380,
     "net.java.dev.jna:jna": -1951542637,
     "net.java.dev.jna:jna-platform": -1862744816,
     "net.javacrumbs.future-converter:future-converter-common": 562244526,
@@ -275,8 +275,7 @@
     "org.json:json": -998714391,
     "org.jspecify:jspecify": -857182007,
     "org.luaj:luaj-jse": 193677934,
-    "org.mockito:mockito-core": 1218972781,
-    "org.objenesis:objenesis": 1083875484,
+    "org.mockito:mockito-core": -76214985,
     "org.openjdk.jmh:jmh-core": 1935023029,
     "org.openjdk.jmh:jmh-generator-annprocess": -1569033546,
     "org.ow2.asm:asm": 544578843,
@@ -1066,15 +1065,15 @@
     },
     "net.bytebuddy:byte-buddy": {
       "shasums": {
-        "jar": "3575dcb8a98faf943d3c1595c47a16047c4fce8a83ebbb26262f1a2f67546357"
+        "jar": "bb78cc9d290d13e27e86fe89fb171521516a33c9822a528c0f151bece5790276"
       },
-      "version": "1.17.7"
+      "version": "1.18.17"
     },
     "net.bytebuddy:byte-buddy-agent": {
       "shasums": {
-        "jar": "a9ba887dca252ad61b7d5153294f34e6f3bdf4b2736b04373d13615a695fc0ff"
+        "jar": "4d72f491b272f461d9476018aada019fa366ddb07a6feece9340bb5b5ab64bdd"
       },
-      "version": "1.17.7"
+      "version": "1.18.17"
     },
     "net.java.dev.jna:jna": {
       "shasums": {
@@ -1318,15 +1317,9 @@
     },
     "org.mockito:mockito-core": {
       "shasums": {
-        "jar": "97a1f835ad84075255aa37809e4379eff541273c02c6201cbad49bd5950932cd"
+        "jar": "46a226f2a021720a8fef4cf72e2a2b4029303f6306797443b1c028951305514c"
       },
-      "version": "5.24.0"
-    },
-    "org.objenesis:objenesis": {
-      "shasums": {
-        "jar": "02dfd0b0439a5591e35b708ed2f5474eb0948f53abf74637e959b8e4ef69bfeb"
-      },
-      "version": "3.3"
+      "version": "5.25.0"
     },
     "org.openjdk.jmh:jmh-core": {
       "shasums": {
@@ -2052,8 +2045,7 @@
     ],
     "org.mockito:mockito-core": [
       "net.bytebuddy:byte-buddy",
-      "net.bytebuddy:byte-buddy-agent",
-      "org.objenesis:objenesis"
+      "net.bytebuddy:byte-buddy-agent"
     ],
     "org.openjdk.jmh:jmh-core": [
       "net.sf.jopt-simple:jopt-simple",
@@ -3305,6 +3297,7 @@
       "net.bytebuddy.description.field",
       "net.bytebuddy.description.method",
       "net.bytebuddy.description.modifier",
+      "net.bytebuddy.description.module",
       "net.bytebuddy.description.type",
       "net.bytebuddy.dynamic",
       "net.bytebuddy.dynamic.loading",
@@ -4287,18 +4280,6 @@
       "org.mockito.stubbing",
       "org.mockito.verification"
     ],
-    "org.objenesis:objenesis": [
-      "org.objenesis",
-      "org.objenesis.instantiator",
-      "org.objenesis.instantiator.android",
-      "org.objenesis.instantiator.annotations",
-      "org.objenesis.instantiator.basic",
-      "org.objenesis.instantiator.gcj",
-      "org.objenesis.instantiator.perc",
-      "org.objenesis.instantiator.sun",
-      "org.objenesis.instantiator.util",
-      "org.objenesis.strategy"
-    ],
     "org.openjdk.jmh:jmh-core": [
       "org.openjdk.jmh",
       "org.openjdk.jmh.annotations",
@@ -4632,7 +4613,6 @@
       "org.jspecify:jspecify",
       "org.luaj:luaj-jse",
       "org.mockito:mockito-core",
-      "org.objenesis:objenesis",
       "org.openjdk.jmh:jmh-core",
       "org.openjdk.jmh:jmh-generator-annprocess",
       "org.ow2.asm:asm",
