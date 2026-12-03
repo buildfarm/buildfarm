@@ -1,10 +1,10 @@
-// Copyright 2025 The Buildfarm Authors. All rights reserved.
+// Copyright 2026 The Buildfarm Authors. All rights reserved.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
-//    http://www.apache.org/licenses/LICENSE-2.0
+//    https://www.apache.org/licenses/LICENSE-2.0
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -18,7 +18,7 @@ import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 
 import build.buildfarm.common.config.BuildfarmConfigs;
-import build.buildfarm.instance.shard.JedisClusterFactory;
+import build.buildfarm.shard.backplane.JedisClusterFactory;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -32,7 +32,6 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
 import redis.clients.jedis.Jedis;
-import redis.clients.jedis.JedisPooled;
 import redis.clients.jedis.UnifiedJedis;
 
 /**
@@ -49,7 +48,7 @@ public class LeaderElectionTest {
   private static final Duration SHORT_RENEWAL = Duration.ofMillis(500);
 
   private BuildfarmConfigs configs = BuildfarmConfigs.getInstance();
-  private JedisPooled pooled;
+  private Pooled pooled;
   private Jedis redis;
   private UnifiedJedis unified;
   private List<LeaderElection> electionsToClose = new ArrayList<>();
@@ -58,8 +57,8 @@ public class LeaderElectionTest {
   public void setUp() throws Exception {
     configs.getBackplane().setRedisUri("redis://localhost:6379");
     unified = JedisClusterFactory.createTest();
-    assertThat(unified).isInstanceOf(JedisPooled.class);
-    pooled = (JedisPooled) unified;
+    assertThat(unified).isInstanceOf(Pooled.class);
+    pooled = (Pooled) unified;
     redis = new Jedis(pooled.getPool().getResource());
     redis.flushDB();
   }
@@ -117,7 +116,8 @@ public class LeaderElectionTest {
 
   @Test
   public void testConstructorWithAllDefaults() {
-    LeaderElection election = createElection("node1");
+    LeaderElection election = new LeaderElection("node1");
+    electionsToClose.add(election);
 
     assertThat(election.getNodeId()).isEqualTo("node1");
     assertThat(election.getLeaseDuration()).isEqualTo(Duration.ofSeconds(60));
