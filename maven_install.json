@@ -88,7 +88,7 @@
     "org.apache.httpcomponents:httpclient": 1643860045,
     "org.apache.tomcat:annotations-api": 1366882333,
     "org.bouncycastle:bcprov-jdk15on": 108122733,
-    "org.checkerframework:checker-qual": -980458168,
+    "org.checkerframework:checker-qual": 1517557769,
     "org.jetbrains:annotations": 989775437,
     "org.jspecify:jspecify": 2105307712,
     "org.mockito:mockito-core": -466787559,
@@ -159,7 +159,7 @@
     "com.google.jimfs:jimfs": 1508016591,
     "com.google.protobuf:protobuf-java": 1679593551,
     "com.google.protobuf:protobuf-java-util": -71017775,
-    "com.google.truth:truth": 1290878285,
+    "com.google.truth:truth": -713056717,
     "com.kohlschutter.junixsocket:junixsocket-common": -853957865,
     "com.kohlschutter.junixsocket:junixsocket-native-common": 654854807,
     "com.owteam.engUtils:netrc": -306880341,
@@ -254,7 +254,7 @@
     "org.bouncycastle:bcprov-jdk15on": -998326039,
     "org.bouncycastle:bcprov-jdk18on": 775163066,
     "org.bouncycastle:bcutil-jdk18on": 1223385985,
-    "org.checkerframework:checker-qual": -1174281632,
+    "org.checkerframework:checker-qual": 200184445,
     "org.codehaus.mojo:animal-sniffer-annotations": -1570976252,
     "org.commonmark:commonmark": 127068869,
     "org.commonmark:commonmark-ext-gfm-tables": -2040303003,
@@ -1192,9 +1192,9 @@
     },
     "org.checkerframework:checker-qual": {
       "shasums": {
-        "jar": "5fcfce0ac50f42b17b7d75023d5afd64211f1bc8ee9a1dea3b4d9e637ae97e9e"
+        "jar": "1e75841c20bfb389fcd21eb89e84b2f7849577e2470124e9a7b8f65874643d20"
       },
-      "version": "4.4.0"
+      "version": "4.5.0"
     },
     "org.codehaus.mojo:animal-sniffer-annotations": {
       "shasums": {
