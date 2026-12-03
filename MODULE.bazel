@@ -174,7 +174,7 @@ maven.install(
         "org.threeten:threetenbp:1.7.5",
         "org.xerial:sqlite-jdbc:3.54.1.0",
         "org.yaml:snakeyaml:2.7",
-        "redis.clients:jedis:8.0.2",
+        "redis.clients:jedis:8.1.0",
     ],
     boms = [
         # keep sorted

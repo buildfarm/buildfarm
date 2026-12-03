@@ -99,7 +99,7 @@
     "org.threeten:threetenbp": -801666435,
     "org.xerial:sqlite-jdbc": -1625764816,
     "org.yaml:snakeyaml": -1448162181,
-    "redis.clients:jedis": 530298870,
+    "redis.clients:jedis": -1946710859,
     "repositories": 514854214
   },
   "__RESOLVED_ARTIFACTS_HASH": {
@@ -122,7 +122,7 @@
     "com.github.docker-java:docker-java-transport": 1636993572,
     "com.github.docker-java:docker-java-transport-jersey": 1638712081,
     "com.github.docker-java:docker-java-transport-netty": -1189138515,
-    "com.github.fppt:jedis-mock": 535836718,
+    "com.github.fppt:jedis-mock": -1366656348,
     "com.github.jnr:jffi": -1023150778,
     "com.github.jnr:jffi:jar:native": -136718591,
     "com.github.jnr:jnr-a64asm": -1767256317,
@@ -272,7 +272,7 @@
     "org.javassist:javassist": -521539343,
     "org.jetbrains.kotlin:kotlin-stdlib": -1872291561,
     "org.jetbrains:annotations": -1020741701,
-    "org.json:json": -998714391,
+    "org.json:json": 366326894,
     "org.jspecify:jspecify": -857182007,
     "org.luaj:luaj-jse": 193677934,
     "org.mockito:mockito-core": -76214985,
@@ -293,8 +293,8 @@
     "org.threeten:threetenbp": 1447859005,
     "org.xerial:sqlite-jdbc": -1589612421,
     "org.yaml:snakeyaml": 534683159,
-    "redis.clients.authentication:redis-authx-core": -1262953137,
-    "redis.clients:jedis": 744085,
+    "redis.clients.authentication:redis-authx-core": -2112752354,
+    "redis.clients:jedis": -1496916041,
     "software.amazon.ion:ion-java": 97504546
   },
   "artifacts": {
@@ -1299,9 +1299,9 @@
     },
     "org.json:json": {
       "shasums": {
-        "jar": "c243f45f9590c12694a4142ed3f07fc70dfb71e4daebd05ae234bf92a2da92a6"
+        "jar": "7dd2de1533e766e2b6c07d8194da85145ad313a167a4760050f5c9b6839604fe"
       },
-      "version": "20260719"
+      "version": "20260814"
     },
     "org.jspecify:jspecify": {
       "shasums": {
@@ -1425,15 +1425,15 @@
     },
     "redis.clients.authentication:redis-authx-core": {
       "shasums": {
-        "jar": "cc56edb08b3df8562cddac108dca61907d21cc4ad04de05e9f5d1b01058390af"
+        "jar": "67875cfeb9ff9e8325045b9ac81d709eb6267b475cb8273fdb9139563458056d"
       },
-      "version": "0.1.1-beta2"
+      "version": "0.2.0"
     },
     "redis.clients:jedis": {
       "shasums": {
-        "jar": "34fb85c67291fd70cee4e2e86240b0c155ea8b998175975e264d86baaf54ffc2"
+        "jar": "1d34b694a2481caf9187cb09635b5c639f023893ee66fca8638155a373205196"
       },
-      "version": "8.0.2"
+      "version": "8.1.0"
     },
     "software.amazon.ion:ion-java": {
       "shasums": {
