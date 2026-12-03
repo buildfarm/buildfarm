@@ -17,7 +17,6 @@ package build.buildfarm.worker;
 import static build.bazel.remote.execution.v2.ExecutionStage.Value.QUEUED;
 import static java.lang.String.format;
 import static java.util.concurrent.Executors.newSingleThreadExecutor;
-import static java.util.concurrent.TimeUnit.MICROSECONDS;
 import static java.util.concurrent.TimeUnit.MINUTES;
 
 import build.bazel.remote.execution.v2.ExecuteOperationMetadata;
@@ -30,12 +29,13 @@ import build.buildfarm.common.Poller;
 import build.buildfarm.v1test.ExecuteEntry;
 import build.buildfarm.v1test.QueueEntry;
 import com.google.common.base.Preconditions;
-import com.google.common.base.Stopwatch;
 import com.google.common.base.Throwables;
 import com.google.longrunning.Operation;
 import com.google.protobuf.Any;
 import com.google.protobuf.Timestamp;
 import com.google.protobuf.util.Timestamps;
+import io.opentelemetry.api.trace.Span;
+import io.opentelemetry.context.Scope;
 import java.io.IOException;
 import java.util.concurrent.ExecutorService;
 import java.util.logging.Level;
@@ -53,16 +53,16 @@ public class MatchStage extends PipelineStage {
 
   class MatchOperationListener implements MatchListener {
     private ExecutionContext executionContext;
-    private final Stopwatch stopwatch;
+    private final long startedAtNanos;
     private long waitStart;
     private long waitDuration;
     private Poller poller = null;
     private boolean matched = false;
 
-    public MatchOperationListener(ExecutionContext executionContext, Stopwatch stopwatch) {
+    public MatchOperationListener(ExecutionContext executionContext, long startedAtNanos) {
       this.executionContext = executionContext;
-      this.stopwatch = stopwatch;
-      waitDuration = this.stopwatch.elapsed(MICROSECONDS);
+      this.startedAtNanos = startedAtNanos;
+      waitDuration = elapsedMicros();
     }
 
     boolean wasMatched() {
@@ -71,13 +71,13 @@ public class MatchStage extends PipelineStage {
 
     @Override
     public boolean onWaitStart() {
-      waitStart = stopwatch.elapsed(MICROSECONDS);
+      waitStart = elapsedMicros();
       return !workerContext.inGracefulShutdown();
     }
 
     @Override
     public void onWaitEnd() {
-      long elapsedUSecs = stopwatch.elapsed(MICROSECONDS);
+      long elapsedUSecs = elapsedMicros();
       waitDuration += elapsedUSecs - waitStart;
       waitStart = elapsedUSecs;
     }
@@ -139,19 +139,31 @@ public class MatchStage extends PipelineStage {
       String operationName = executionContext.queueEntry.getExecuteEntry().getOperationName();
       start(operationName);
 
-      long matchingAtUSecs = stopwatch.elapsed(MICROSECONDS);
-      ExecutionContext matchedExecutionContext = match(executionContext);
-      long matchedInUSecs = stopwatch.elapsed(MICROSECONDS) - matchingAtUSecs;
-      complete(operationName, matchedInUSecs, waitDuration, true);
-      matchedExecutionContext.poller.pause();
-      try {
-        output.put(matchedExecutionContext);
-      } catch (InterruptedException e) {
-        error.put(matchedExecutionContext);
-        throw e;
+      Span span = PipelineSpan.start("buildfarm.pipeline.match", executionContext);
+      try (Scope ignored = span.makeCurrent()) {
+        long matchingAtUSecs = elapsedMicros();
+        ExecutionContext matchedExecutionContext =
+            match(executionContext).toBuilder()
+                .setPipelineSpanContext(span.getSpanContext())
+                .build();
+        long matchedInUSecs = elapsedMicros() - matchingAtUSecs;
+        complete(operationName, matchedInUSecs, waitDuration, true);
+        matchedExecutionContext.poller.pause();
+        try {
+          output.put(matchedExecutionContext);
+        } catch (InterruptedException e) {
+          error.put(matchedExecutionContext);
+          throw e;
+        }
+        matched = true;
+        return true;
+      } finally {
+        span.end();
       }
-      matched = true;
-      return true;
+    }
+
+    private long elapsedMicros() {
+      return (System.nanoTime() - startedAtNanos) / 1_000;
     }
   }
 
@@ -167,12 +179,12 @@ public class MatchStage extends PipelineStage {
     if (workerContext.inGracefulShutdown() || isPaused() || output.isStalled()) {
       return;
     }
-    Stopwatch stopwatch = Stopwatch.createStarted();
+    long startedAtNanos = System.nanoTime();
     ExecutionContext executionContext = ExecutionContext.newBuilder().build();
     if (!output.claim(executionContext)) {
       return;
     }
-    MatchOperationListener listener = new MatchOperationListener(executionContext, stopwatch);
+    MatchOperationListener listener = new MatchOperationListener(executionContext, startedAtNanos);
     try {
       workerContext.match(listener);
     } finally {

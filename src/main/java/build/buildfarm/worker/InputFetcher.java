@@ -17,7 +17,6 @@ package build.buildfarm.worker;
 import static build.bazel.remote.execution.v2.ExecutionStage.Value.QUEUED;
 import static java.lang.String.format;
 import static java.util.concurrent.TimeUnit.DAYS;
-import static java.util.concurrent.TimeUnit.MICROSECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
 
 import build.bazel.remote.execution.v2.Action;
@@ -36,7 +35,6 @@ import build.buildfarm.v1test.ExecuteEntry;
 import build.buildfarm.v1test.QueuedOperation;
 import build.buildfarm.v1test.Tree;
 import com.google.common.annotations.VisibleForTesting;
-import com.google.common.base.Stopwatch;
 import com.google.common.collect.Iterables;
 import com.google.longrunning.Operation;
 import com.google.protobuf.Any;
@@ -47,6 +45,9 @@ import com.google.protobuf.util.Timestamps;
 import com.google.rpc.Code;
 import com.google.rpc.Status;
 import io.grpc.Deadline;
+import io.opentelemetry.api.trace.Span;
+import io.opentelemetry.api.trace.StatusCode;
+import io.opentelemetry.context.Scope;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.nio.file.attribute.UserPrincipal;
@@ -119,7 +120,7 @@ public class InputFetcher implements Runnable {
     return constraintFailures;
   }
 
-  private long runInterruptibly(Stopwatch stopwatch) throws InterruptedException {
+  private long runInterruptibly(long startedAtNanos) throws InterruptedException {
     workerContext.resumePoller(
         executionContext.poller,
         "InputFetcher",
@@ -130,7 +131,7 @@ public class InputFetcher implements Runnable {
         pollerExecutor);
     polling = true;
     try {
-      return fetchPolled(stopwatch);
+      return fetchPolled(startedAtNanos);
     } finally {
       if (polling) {
         executionContext.poller.pause();
@@ -215,7 +216,7 @@ public class InputFetcher implements Runnable {
   }
 
   @VisibleForTesting
-  long fetchPolled(Stopwatch stopwatch) throws InterruptedException {
+  long fetchPolled(long startedAtNanos) throws InterruptedException {
     Timestamp inputFetchStart = Timestamps.now();
 
     String executionName = executionContext.queueEntry.getExecuteEntry().getOperationName();
@@ -249,6 +250,8 @@ public class InputFetcher implements Runnable {
           executionContext.queueEntry.getExecuteEntry().getActionDigest().getDigestFunction();
       build.buildfarm.v1test.Digest inputRootDigest =
           DigestUtil.fromDigest(queuedOperation.getAction().getInputRootDigest(), digestFunction);
+      Span.current()
+          .setAttribute("buildfarm.input_fetch.input_root", DigestUtil.toString(inputRootDigest));
 
       UserPrincipal owner = null;
       if (executionContext.claim.get(UserPrincipalLease.RESOURCE_NAME)
@@ -296,10 +299,10 @@ public class InputFetcher implements Runnable {
     // we are now responsible for destroying the exec dir if anything goes wrong
     boolean completed = false;
     try {
-      long fetchUSecs = stopwatch.elapsed(MICROSECONDS);
+      long fetchUSecs = elapsedMicros(startedAtNanos);
       proceedToOutput(queuedOperation.getAction(), command, execDir, queuedOperation.getTree());
       completed = true;
-      return stopwatch.elapsed(MICROSECONDS) - fetchUSecs;
+      return elapsedMicros(startedAtNanos) - fetchUSecs;
     } finally {
       if (!completed) {
         try {
@@ -368,38 +371,49 @@ public class InputFetcher implements Runnable {
   public void run() {
     long stallUSecs = 0;
     String executionName = executionContext.queueEntry.getExecuteEntry().getOperationName();
-    Stopwatch stopwatch = Stopwatch.createStarted();
-    try {
-      stallUSecs = runInterruptibly(stopwatch);
-    } catch (InterruptedException e) {
-      /* we can be interrupted when the poller fails */
+    long startedAtNanos = System.nanoTime();
+    Span span = PipelineSpan.start("buildfarm.pipeline.input_fetch", executionContext);
+    try (Scope ignored = span.makeCurrent()) {
       try {
-        owner.error().put(executionContext);
-      } catch (InterruptedException errorEx) {
-        log.log(Level.SEVERE, format("interrupted while erroring %s", executionName), errorEx);
-      } finally {
-        Thread.currentThread().interrupt();
-      }
-    } catch (Exception e) {
-      log.log(Level.WARNING, format("error while fetching inputs: %s", executionName), e);
-      try {
-        owner.error().put(executionContext);
-      } catch (InterruptedException errorEx) {
-        log.log(Level.SEVERE, format("interrupted while erroring %s", executionName), errorEx);
-      }
-      throw e;
-    } finally {
-      boolean wasInterrupted = Thread.interrupted();
-      // allow release to occur without interrupted state
-      try {
-        owner.releaseInputFetcher(
-            executionName, stopwatch.elapsed(MICROSECONDS), stallUSecs, success);
-      } finally {
-        if (wasInterrupted) {
+        stallUSecs = runInterruptibly(startedAtNanos);
+      } catch (InterruptedException e) {
+        /* we can be interrupted when the poller fails */
+        try {
+          owner.error().put(executionContext);
+        } catch (InterruptedException errorEx) {
+          log.log(Level.SEVERE, format("interrupted while erroring %s", executionName), errorEx);
+        } finally {
           Thread.currentThread().interrupt();
         }
+      } catch (Exception e) {
+        span.setStatus(StatusCode.ERROR, e.getClass().getSimpleName());
+        span.recordException(e);
+        log.log(Level.WARNING, format("error while fetching inputs: %s", executionName), e);
+        try {
+          owner.error().put(executionContext);
+        } catch (InterruptedException errorEx) {
+          log.log(Level.SEVERE, format("interrupted while erroring %s", executionName), errorEx);
+        }
+        throw e;
+      } finally {
+        boolean wasInterrupted = Thread.interrupted();
+        // allow release to occur without interrupted state
+        try {
+          owner.releaseInputFetcher(
+              executionName, elapsedMicros(startedAtNanos), stallUSecs, success);
+        } finally {
+          if (wasInterrupted) {
+            Thread.currentThread().interrupt();
+          }
+        }
       }
+    } finally {
+      span.end();
     }
+  }
+
+  private static long elapsedMicros(long startedAtNanos) {
+    return (System.nanoTime() - startedAtNanos) / 1_000;
   }
 
   private void failOperation(ExecutedActionMetadata partialExecutionMetadata, Status status)
