@@ -12,12 +12,12 @@
   "customManagers": [
     {
       "customType": "regex",
-      "description": "Keep native and Java gRPC dependencies synchronized",
+      "description": "Track the Maven gRPC BOM and test artifact version",
       "managerFilePatterns": [
         "/^MODULE\\.bazel$/"
       ],
       "matchStrings": [
-        "# renovate: datasource=(?<datasource>[^\\s]+) depName=(?<depName>[^\\s]+) versioning=(?<versioning>[^\\s]+)\\s+GRPC_VERSION = \\\"(?<currentValue>[^\\\"]+)\\\""
+        "# renovate: datasource=(?<datasource>[^\\s]+) depName=(?<depName>[^\\s]+) versioning=(?<versioning>[^\\s]+)\\s+GRPC_MAVEN_VERSION = \\\"(?<currentValue>[^\\\"]+)\\\""
       ]
     }
   ],
