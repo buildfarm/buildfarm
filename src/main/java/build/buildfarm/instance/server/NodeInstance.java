@@ -155,6 +155,7 @@ import java.util.logging.Logger;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import java.util.stream.StreamSupport;
+import javax.net.ssl.SSLException;
 import lombok.extern.java.Log;
 import org.apache.http.auth.Credentials;
 import org.jspecify.annotations.Nullable;
@@ -738,7 +739,17 @@ public abstract class NodeInstance extends InstanceBase {
     }
     connection.setInstanceFollowRedirects(true);
     // request timeout?
-    int status = connection.getResponseCode();
+    int status;
+    try {
+      status = connection.getResponseCode();
+    } catch (SSLException e) {
+      // the JDK message names no endpoint, so say which one we were talking to
+      String endpoint =
+          url.getPort() > 0
+              ? format("%s://%s:%d", url.getProtocol(), url.getHost(), url.getPort())
+              : format("%s://%s", url.getProtocol(), url.getHost());
+      throw new SSLException(format("%s (%s)", e.getMessage(), endpoint), e);
+    }
 
     if (status != HttpURLConnection.HTTP_OK) {
       String message = connection.getResponseMessage();
@@ -886,7 +897,7 @@ public abstract class NodeInstance extends InstanceBase {
                 getBlobWrite(
                     Compressor.Value.IDENTITY, actualDigest, UUID.randomUUID(), requestMetadata));
       } catch (Exception e) {
-        log.log(Level.WARNING, "download attempt failed", e);
+        log.log(Level.WARNING, format("download attempt failed: url[%d]=%s", urlIndex, url), e);
         lastException = e;
       }
       urlIndex++;
