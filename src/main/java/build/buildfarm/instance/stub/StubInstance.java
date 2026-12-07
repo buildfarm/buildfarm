@@ -106,6 +106,7 @@ import build.buildfarm.v1test.ShutDownWorkerGracefullyRequest;
 import build.buildfarm.v1test.Tree;
 import build.buildfarm.v1test.WorkerControlGrpc;
 import build.buildfarm.v1test.WorkerControlGrpc.WorkerControlBlockingStub;
+import build.buildfarm.v1test.WorkerControlGrpc.WorkerControlFutureStub;
 import build.buildfarm.v1test.WorkerPipelineChangeRequest;
 import build.buildfarm.v1test.WorkerPipelineChangeResponse;
 import build.buildfarm.v1test.WorkerProfileGrpc;
@@ -370,6 +371,16 @@ public class StubInstance extends InstanceBase {
             @Override
             public WorkerControlBlockingStub get() {
               return WorkerControlGrpc.newBlockingStub(channel);
+            }
+          });
+
+  @SuppressWarnings("Guava")
+  private final Supplier<WorkerControlFutureStub> workerControlFutureStub =
+      Suppliers.memoize(
+          new Supplier<>() {
+            @Override
+            public WorkerControlFutureStub get() {
+              return WorkerControlGrpc.newFutureStub(channel);
             }
           });
 
@@ -1087,15 +1098,11 @@ public class StubInstance extends InstanceBase {
   public ListenableFuture<WorkerPipelineChangeResponse> pipelineChange(
       String name, List<PipelineChange> changes) {
     throwIfStopped();
-    SettableFuture<WorkerPipelineChangeResponse> result = SettableFuture.create();
-
-    result.set(
-        deadlined(workerControlBlockingStub)
-            .pipelineChange(
-                WorkerPipelineChangeRequest.newBuilder()
-                    .setWorkerName(name)
-                    .addAllChanges(changes)
-                    .build()));
-    return result;
+    return deadlined(workerControlFutureStub)
+        .pipelineChange(
+            WorkerPipelineChangeRequest.newBuilder()
+                .setWorkerName(name)
+                .addAllChanges(changes)
+                .build());
   }
 }
