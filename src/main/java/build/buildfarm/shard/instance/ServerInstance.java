@@ -997,6 +997,25 @@ public class ServerInstance extends NodeInstance {
     }
   }
 
+  private void pruneInactiveLocations(
+      build.buildfarm.v1test.Digest blobDigest, Set<String> locationSet, Set<String> workerSet) {
+    if (!configs.getServer().isPruneInactiveBlobLocations() || workerSet.isEmpty()) {
+      return;
+    }
+    Set<String> inactiveWorkers = Sets.difference(locationSet, workerSet).immutableCopy();
+    if (inactiveWorkers.isEmpty()) {
+      return;
+    }
+    try {
+      backplane.adjustBlobLocations(blobDigest, Collections.emptySet(), inactiveWorkers);
+    } catch (IOException e) {
+      log.log(
+          Level.WARNING,
+          format("error removing inactive locations for %s", DigestUtil.toString(blobDigest)),
+          e);
+    }
+  }
+
   private Set<String> filterAndAdjustWorkersForDigest(
       build.buildfarm.v1test.Digest digest,
       Set<String> originalWorkerSetWithDigest,
@@ -1307,6 +1326,7 @@ public class ServerInstance extends NodeInstance {
               .collect(Collectors.toSet());
       locationSet = backplane.getBlobLocationSet(blobDigest);
       workersList = new ArrayList<>(Sets.intersection(locationSet, workerSet));
+      pruneInactiveLocations(blobDigest, locationSet, workerSet);
     } catch (IOException e) {
       blobObserver.onError(e);
       return;
@@ -3567,6 +3587,7 @@ public class ServerInstance extends NodeInstance {
               .collect(Collectors.toSet());
       locationSet = backplane.getBlobLocationSet(blobDigest);
       workersList = new ArrayList<>(Sets.intersection(locationSet, workerSet));
+      pruneInactiveLocations(blobDigest, locationSet, workerSet);
     } catch (IOException e) {
       return immediateFailedFuture(e);
     }
