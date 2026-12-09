@@ -33,4 +33,11 @@ public class CasIndexSettings {
    * @details The cas key is a global buildfarm config.
    */
   public String casQuery;
+
+  /**
+   * @field storageWorkersHashName
+   * @brief The redis hash that lists the active storage workers.
+   * @details Hosts missing from it are removed from the CAS entries.
+   */
+  public String storageWorkersHashName;
 }
