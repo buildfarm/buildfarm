@@ -1274,7 +1274,7 @@ public class ServerInstanceTest {
             .addQualifiers(Qualifier.newBuilder().setName("checksum.sri").setValue(checksum))
             .build();
 
-    var checksumDigest = DIGEST_UTIL.build(hash, -1);
+    build.buildfarm.v1test.Digest checksumDigest = DIGEST_UTIL.build(hash, -1);
     when(mockWorkerInstance.findMissingBlobs(
             argThat(
                 digests ->
