@@ -911,6 +911,15 @@ public class ServerInstance extends NodeInstance {
       result.mergeFrom(responseDigest);
       return true;
     }
+    if (digest.getSize() == -1) {
+      // A lookup that omits the digest has not resolved its size.
+      Digest responseDigest = Iterables.getOnlyElement(missingOrPopulated, null);
+      if (responseDigest == null || responseDigest.getSizeBytes() == -1) {
+        return false;
+      }
+      result.mergeFrom(responseDigest);
+      return true;
+    }
     return Iterables.isEmpty(missingOrPopulated);
   }
 
