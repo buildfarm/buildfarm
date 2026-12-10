@@ -40,13 +40,18 @@ import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.atMost;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import build.bazel.remote.asset.v1.FetchBlobRequest;
+import build.bazel.remote.asset.v1.FetchBlobResponse;
+import build.bazel.remote.asset.v1.Qualifier;
 import build.bazel.remote.execution.v2.Action;
 import build.bazel.remote.execution.v2.ActionResult;
 import build.bazel.remote.execution.v2.Command;
@@ -72,6 +77,7 @@ import build.buildfarm.common.Watcher;
 import build.buildfarm.common.Write.NullWrite;
 import build.buildfarm.common.config.BuildfarmConfigs;
 import build.buildfarm.instance.stub.StubInstance;
+import build.buildfarm.server.services.FetchService;
 import build.buildfarm.shard.ac.ShardActionCache;
 import build.buildfarm.v1test.ExecuteEntry;
 import build.buildfarm.v1test.QueueEntry;
@@ -86,6 +92,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Maps;
+import com.google.common.io.BaseEncoding;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
@@ -1249,6 +1256,58 @@ public class ServerInstanceTest {
 
     verify(mockBackplane, atLeastOnce()).getStorageWorkers();
     verify(mockInstanceLoader, atLeastOnce()).load(eq(workerName));
+  }
+
+  @Test
+  public void fetchBlobDownloadsWhenCasLookupDoesNotResolveSize() throws Exception {
+    String workerName = "worker";
+    when(mockInstanceLoader.load(workerName)).thenReturn(mockWorkerInstance);
+    when(mockBackplane.getStorageWorkers()).thenReturn(shardWorkers(workerName));
+
+    String hash = "4f4fb700ef54461cfa02571ae0db9a0dc1e0cdb5577484a6d75e68dc38e8acc1";
+    String uri = "https://registry.example/v2/image/blobs/sha256:" + hash;
+    String checksum =
+        "sha256-" + BaseEncoding.base64().encode(BaseEncoding.base16().lowerCase().decode(hash));
+    FetchBlobRequest request =
+        FetchBlobRequest.newBuilder()
+            .addUris(uri)
+            .addQualifiers(Qualifier.newBuilder().setName("checksum.sri").setValue(checksum))
+            .build();
+
+    build.buildfarm.v1test.Digest checksumDigest = DIGEST_UTIL.build(hash, -1);
+    when(mockWorkerInstance.findMissingBlobs(
+            argThat(
+                digests ->
+                    Iterables.elementsEqual(
+                        digests, ImmutableList.of(DigestUtil.toDigest(checksumDigest)))),
+            eq(DigestFunction.Value.SHA256),
+            any(RequestMetadata.class)))
+        .thenReturn(immediateFuture(ImmutableList.of()));
+
+    ServerInstance fetchInstance = spy(instance);
+    doReturn(immediateFuture(DIGEST_UTIL.build(hash, 32)))
+        .when(fetchInstance)
+        .fetchBlob(
+            eq(ImmutableList.of(uri)),
+            eq(Map.of()),
+            eq(checksumDigest),
+            eq(
+                build.buildfarm.v1test.Digest.newBuilder()
+                    .setDigestFunction(DigestFunction.Value.SHA256)
+                    .build()),
+            any(RequestMetadata.class));
+    StreamObserver<FetchBlobResponse> response = mock(StreamObserver.class);
+
+    new FetchService(fetchInstance).fetchBlob(request, response);
+
+    verify(response)
+        .onNext(
+            FetchBlobResponse.newBuilder()
+                .setBlobDigest(Digest.newBuilder().setHash(hash).setSizeBytes(32))
+                .setDigestFunction(DigestFunction.Value.SHA256)
+                .build());
+    verify(response).onCompleted();
+    verify(response, never()).onError(any());
   }
 
   @Test
