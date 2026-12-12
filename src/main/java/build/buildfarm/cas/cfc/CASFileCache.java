@@ -2794,7 +2794,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
         boolean inserted = false;
         try {
           // acquire the key lock
-          fileStoreMover.move(writePath, CASFileCache.this.getPath(actual, key));
+          Files.createLink(CASFileCache.this.getPath(actual, key), writePath);
           existingEntry = safeStorageInsertion(key, entry);
           inserted = existingEntry == null;
         } catch (FileAlreadyExistsException e) {
