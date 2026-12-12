@@ -19,12 +19,14 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import build.bazel.remote.execution.v2.RequestMetadata;
+import build.buildfarm.common.CasIndexResults;
 import build.buildfarm.common.DigestUtil;
 import build.buildfarm.common.DigestUtil.HashFunction;
 import build.buildfarm.common.config.BuildfarmConfigs;
@@ -70,6 +72,8 @@ import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 import redis.clients.jedis.AbstractPipeline;
 import redis.clients.jedis.UnifiedJedis;
+import redis.clients.jedis.params.ScanParams;
+import redis.clients.jedis.resps.ScanResult;
 
 @RunWith(JUnit4.class)
 public class RedisShardBackplaneTest {
@@ -501,5 +505,55 @@ public class RedisShardBackplaneTest {
             "",
             ShardCodec.DEFAULT_CODEC.worker().print(shardWorker));
     verify(jedis, times(1)).publish(anyString(), anyString());
+  }
+
+  private UnifiedJedis jedisWithCasKeys(
+      Set<String> storageWorkers, Map<String, Set<String>> casKeys) {
+    UnifiedJedis jedis = mock(UnifiedJedis.class);
+    when(mockJedisClusterFactory.get()).thenReturn(jedis);
+    when(jedis.hkeys(configs.getBackplane().getWorkersHashName() + "_storage"))
+        .thenReturn(storageWorkers);
+    when(jedis.scan(eq("0"), any(ScanParams.class)))
+        .thenReturn(new ScanResult<>("0", ImmutableList.copyOf(casKeys.keySet())));
+    casKeys.forEach((key, hosts) -> when(jedis.smembers(key)).thenReturn(hosts));
+    return jedis;
+  }
+
+  @Test
+  public void reindexCasRemovesOnlyWorkersMissingFromStorageWorkers() throws IOException {
+    String keptKey = configs.getBackplane().getCasPrefix() + ":kept/1";
+    String deletedKey = configs.getBackplane().getCasPrefix() + ":deleted/1";
+    UnifiedJedis jedis =
+        jedisWithCasKeys(
+            ImmutableSet.of("active"),
+            ImmutableMap.of(
+                keptKey, ImmutableSet.of("active", "departed"),
+                deletedKey, ImmutableSet.of("departed")));
+    RedisShardBackplane backplane = createBackplane("reindex-cas-test");
+    backplane.start("startTime/test:0000", name -> {});
+
+    CasIndexResults results = backplane.reindexCas();
+
+    verify(jedis, times(1)).srem(keptKey, "departed");
+    verify(jedis, times(1)).srem(deletedKey, "departed");
+    verify(jedis, never()).del(anyString());
+    assertThat(results.totalKeys).isEqualTo(2);
+    assertThat(results.removedKeys).isEqualTo(1);
+    assertThat(results.removedHosts).isEqualTo(2);
+  }
+
+  @Test
+  public void reindexCasLeavesTheCasAloneWithoutStorageWorkers() throws IOException {
+    String key = configs.getBackplane().getCasPrefix() + ":hash/1";
+    UnifiedJedis jedis =
+        jedisWithCasKeys(ImmutableSet.of(), ImmutableMap.of(key, ImmutableSet.of("active")));
+    RedisShardBackplane backplane = createBackplane("reindex-cas-no-workers-test");
+    backplane.start("startTime/test:0000", name -> {});
+
+    CasIndexResults results = backplane.reindexCas();
+
+    verify(jedis, never()).del(anyString());
+    verify(jedis, never()).srem(anyString(), any(String[].class));
+    assertThat(results.removedKeys).isEqualTo(0);
   }
 }

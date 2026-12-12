@@ -102,7 +102,14 @@ public class WorkerIndexer {
     Long totalKeys = 0L;
     Long removedKeys = 0L;
     Long removedHosts = 0L;
-    Set<String> activeWorkers = cluster.hkeys("Workers");
+    Set<String> activeWorkers = cluster.hkeys(settings.storageWorkersHashName);
+    if (activeWorkers.isEmpty()) {
+      log.warning(
+          String.format(
+              "Skipping CAS Indexer for Node %s: no workers in %s.",
+              nodeName, settings.storageWorkersHashName));
+      return;
+    }
     log.info(
         String.format(
             "Initializing CAS Indexer for Node %s with %d active workers.",
@@ -122,20 +129,20 @@ public class WorkerIndexer {
       if (scanResult != null) {
         List<String> casKeys = scanResult.getResult();
         for (String casKey : casKeys) {
-          totalKeys += casKeys.size();
-          Set<String> intersectSource = cluster.smembers(casKey);
-          Set<String> intersectResult =
-              intersectSource.stream()
-                  .distinct()
-                  .filter(activeWorkers::contains)
+          totalKeys++;
+          Set<String> hosts = cluster.smembers(casKey);
+          Set<String> inactiveHosts =
+              hosts.stream()
+                  .filter(host -> !activeWorkers.contains(host))
                   .collect(Collectors.toSet());
-          removedHosts += (intersectSource.size() - intersectResult.size());
-          if (intersectResult.isEmpty()) {
-            removedKeys++;
-            cluster.del(casKey);
-          } else {
-            cluster.sadd(casKey, intersectResult.toArray(new String[0]));
+          if (inactiveHosts.isEmpty()) {
+            continue;
           }
+          removedHosts += inactiveHosts.size();
+          if (inactiveHosts.size() == hosts.size()) {
+            removedKeys++;
+          }
+          cluster.srem(casKey, inactiveHosts.toArray(new String[0]));
         }
         cursor = scanResult.getCursor();
       }
