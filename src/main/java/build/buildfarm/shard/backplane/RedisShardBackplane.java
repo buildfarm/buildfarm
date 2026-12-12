@@ -99,6 +99,7 @@ import lombok.extern.java.Log;
 import org.jspecify.annotations.Nullable;
 import redis.clients.jedis.AbstractPipeline;
 import redis.clients.jedis.UnifiedJedis;
+import redis.clients.jedis.exceptions.JedisException;
 
 @Log
 public class RedisShardBackplane implements Backplane {
@@ -546,15 +547,17 @@ public class RedisShardBackplane implements Backplane {
         log.log(Level.WARNING, "subscriberService has not stopped");
       }
     }
-    if (leaderElection != null) {
-      leaderElection.close();
-      leaderElection = null;
-      log.log(Level.FINER, "leaderElection has been closed");
-    }
-    if (client != null) {
-      client.close();
-      client = null;
-      log.log(Level.FINER, "client has been closed");
+    synchronized (this) {
+      if (leaderElection != null) {
+        leaderElection.close();
+        leaderElection = null;
+        log.log(Level.FINER, "leaderElection has been closed");
+      }
+      if (client != null) {
+        client.close();
+        client = null;
+        log.log(Level.FINER, "client has been closed");
+      }
     }
   }
 
@@ -586,9 +589,18 @@ public class RedisShardBackplane implements Backplane {
     return election;
   }
 
+  private <T> T callForLeaderElection(RedisClient.JedisContext<T> context) throws IOException {
+    try {
+      return client.call(context);
+    } catch (JedisException e) {
+      throw new IOException(e);
+    }
+  }
+
   @Override
   public boolean tryBecomeLeader(String electionKey) throws IOException {
-    return client.call(jedis -> getOrCreateLeaderElection().tryBecomeLeader(jedis, electionKey));
+    return callForLeaderElection(
+        jedis -> getOrCreateLeaderElection().tryBecomeLeader(jedis, electionKey));
   }
 
   @Override
@@ -597,7 +609,7 @@ public class RedisShardBackplane implements Backplane {
     if (election == null) {
       return false;
     }
-    return client.call(jedis -> election.isLeader(jedis, electionKey));
+    return callForLeaderElection(jedis -> election.isLeader(jedis, electionKey));
   }
 
   @Override
@@ -606,9 +618,9 @@ public class RedisShardBackplane implements Backplane {
     if (election == null) {
       return;
     }
-    client.call(
+    callForLeaderElection(
         jedis -> {
-          election.resignLeadership(jedis, electionKey);
+          election.stopParticipating(jedis, electionKey);
           return null;
         });
   }

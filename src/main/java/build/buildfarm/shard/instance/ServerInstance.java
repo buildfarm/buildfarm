@@ -838,12 +838,21 @@ public class ServerInstance extends NodeInstance {
     }
 
     if (dispatchedMonitor != null) {
-      boolean becameLeader = backplane.tryBecomeLeader(ELECTION_KEY_DISPATCHEDMONITOR);
-      log.log(
-          Level.INFO,
-          format(
-              "name='%s' leader election result: %s",
-              publicName, becameLeader ? "LEADER" : "FOLLOWER"));
+      try {
+        boolean becameLeader = backplane.tryBecomeLeader(ELECTION_KEY_DISPATCHEDMONITOR);
+        log.log(
+            Level.INFO,
+            format(
+                "name='%s' leader election result: %s",
+                publicName, becameLeader ? "LEADER" : "FOLLOWER"));
+      } catch (IOException e) {
+        log.log(
+            Level.WARNING,
+            format(
+                "name='%s' error attempting leader election for %s, starting anyway",
+                publicName, ELECTION_KEY_DISPATCHEDMONITOR),
+            e);
+      }
       dispatchedMonitor.start();
     }
     if (operationQueuer != null) {

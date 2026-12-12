@@ -22,7 +22,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -73,17 +75,16 @@ import redis.clients.jedis.params.SetParams;
 public class LeaderElection implements Closeable {
   private static final String REDIS_KEY_PREFIX = "buildfarm:leader:";
 
+  private static String ifLeaderScript(String command) {
+    return "if redis.call('get', KEYS[1]) == ARGV[1] then return " + command + " else return 0 end";
+  }
+
   // Lua script for atomic renewal - checks ownership before extending TTL
   private static final String RENEWAL_SCRIPT =
-      "if redis.call('get', KEYS[1]) == ARGV[1] then "
-          + "return redis.call('pexpire', KEYS[1], ARGV[2]) "
-          + "else return 0 end";
+      ifLeaderScript("redis.call('pexpire', KEYS[1], ARGV[2])");
 
   // Lua script for atomic resignation - checks ownership before deleting
-  private static final String RESIGN_SCRIPT =
-      "if redis.call('get', KEYS[1]) == ARGV[1] then "
-          + "return redis.call('del', KEYS[1]) "
-          + "else return 0 end";
+  private static final String RESIGN_SCRIPT = ifLeaderScript("redis.call('del', KEYS[1])");
 
   /**
    * @field nodeId The unique identifier for this node (e.g., hostname, UUID)
@@ -123,10 +124,18 @@ public class LeaderElection implements Closeable {
   private final Map<String, UnifiedJedis> candidateElections = new ConcurrentHashMap<>();
 
   /**
-   * @field leadershipCallbacks List of callbacks to invoke on leadership changes
+   * @field lastErrors Most recent {@link JedisException} per election key encountered during
+   *     acquisition or renewal. Cleared once Redis responds normally, and rethrown by {@link
+   *     #isLeader} while set so callers can fail open when Redis is unavailable or rejects lease
+   *     commands.
+   */
+  private final Map<String, JedisException> lastErrors = new ConcurrentHashMap<>();
+
+  /**
+   * @field leadershipCallbacks Thread-safe list of callbacks to invoke on leadership changes
    */
   private final List<BiConsumer<String, Boolean>> leadershipCallbacks =
-      Collections.synchronizedList(new java.util.ArrayList<>());
+      new CopyOnWriteArrayList<>();
 
   /**
    * @class ElectionState
@@ -136,13 +145,11 @@ public class LeaderElection implements Closeable {
     final UnifiedJedis jedis;
     final String leaderValue;
     final long acquisitionTimestamp;
-    volatile boolean wasLeader;
 
     ElectionState(UnifiedJedis jedis, String leaderValue) {
       this.jedis = jedis;
       this.leaderValue = leaderValue;
       this.acquisitionTimestamp = System.currentTimeMillis();
-      this.wasLeader = true;
     }
   }
 
@@ -241,13 +248,30 @@ public class LeaderElection implements Closeable {
       String value = newLeaderValue();
       SetParams params = new SetParams().nx().px(leaseDuration.toMillis());
       String result = jedis.set(redisKey, value, params);
+      lastErrors.remove(electionKey);
 
       boolean acquired = "OK".equals(result);
       if (acquired) {
-        activeElections.put(electionKey, new ElectionState(jedis, value));
+        if (closed.get()) {
+          releaseIfOwned(jedis, redisKey, value, electionKey);
+          candidateElections.remove(electionKey);
+          return false;
+        }
+        ElectionState state = new ElectionState(jedis, value);
+        activeElections.put(electionKey, state);
+        if (closed.get()) {
+          if (activeElections.remove(electionKey, state)) {
+            releaseIfOwned(jedis, redisKey, value, electionKey);
+          }
+          candidateElections.remove(electionKey);
+          return false;
+        }
         log.info(String.format("Node '%s' became leader for '%s'", nodeId, electionKey));
         notifyLeadershipChange(electionKey, true);
       } else {
+        if (closed.get()) {
+          candidateElections.remove(electionKey);
+        }
         log.fine(
             String.format(
                 "Node '%s' failed to become leader for '%s' (already held by another node)",
@@ -256,11 +280,14 @@ public class LeaderElection implements Closeable {
 
       return acquired;
     } catch (JedisException e) {
+      if (!closed.get()) {
+        lastErrors.put(electionKey, e);
+      }
       log.log(
           Level.SEVERE,
           String.format("Error attempting to become leader for '%s'", electionKey),
           e);
-      return false;
+      throw e;
     }
   }
 
@@ -292,6 +319,7 @@ public class LeaderElection implements Closeable {
               RENEWAL_SCRIPT,
               Collections.singletonList(redisKey),
               List.of(value, String.valueOf(leaseDuration.toMillis())));
+      lastErrors.remove(electionKey);
 
       boolean renewed = Long.valueOf(1).equals(result);
       if (renewed) {
@@ -300,15 +328,17 @@ public class LeaderElection implements Closeable {
         log.warning(
             String.format(
                 "Node '%s' failed to renew leadership for '%s' (lost)", nodeId, electionKey));
-        handleLeadershipLoss(electionKey);
+        handleLeadershipLoss(electionKey, state);
       }
 
       return renewed;
     } catch (JedisException e) {
-      log.severe(
-          String.format("Error renewing leadership for '%s': %s", electionKey, e.getMessage()));
-      handleLeadershipLoss(electionKey);
-      return false;
+      if (!closed.get()) {
+        lastErrors.put(electionKey, e);
+      }
+      log.log(Level.SEVERE, String.format("Error renewing leadership for '%s'", electionKey), e);
+      handleLeadershipLoss(electionKey, state);
+      throw e;
     }
   }
 
@@ -325,6 +355,10 @@ public class LeaderElection implements Closeable {
 
     ElectionState state = activeElections.get(electionKey);
     if (state == null) {
+      JedisException lastError = lastErrors.get(electionKey);
+      if (lastError != null) {
+        throw lastError;
+      }
       return false;
     }
 
@@ -332,11 +366,11 @@ public class LeaderElection implements Closeable {
 
     try {
       String currentLeader = jedis.get(redisKey);
+      lastErrors.remove(electionKey);
       return state.leaderValue.equals(currentLeader);
     } catch (JedisException e) {
-      log.severe(
-          String.format("Error checking leadership for '%s': %s", electionKey, e.getMessage()));
-      return false;
+      log.log(Level.SEVERE, String.format("Error checking leadership for '%s'", electionKey), e);
+      throw e;
     }
   }
 
@@ -372,9 +406,8 @@ public class LeaderElection implements Closeable {
       }
       return value;
     } catch (JedisException e) {
-      log.severe(
-          String.format("Error getting current leader for '%s': %s", electionKey, e.getMessage()));
-      return null;
+      log.log(Level.SEVERE, String.format("Error getting current leader for '%s'", electionKey), e);
+      throw e;
     }
   }
 
@@ -416,21 +449,22 @@ public class LeaderElection implements Closeable {
 
       boolean resigned = Long.valueOf(1).equals(result);
       if (resigned) {
-        activeElections.remove(electionKey);
-        log.info(String.format("Node '%s' resigned leadership for '%s'", nodeId, electionKey));
-        notifyLeadershipChange(electionKey, false);
+        if (activeElections.remove(electionKey, state)) {
+          log.info(String.format("Node '%s' resigned leadership for '%s'", nodeId, electionKey));
+          notifyLeadershipChange(electionKey, false);
+        }
       } else {
         log.warning(
             String.format(
                 "Node '%s' failed to resign leadership for '%s' (not current leader)",
                 nodeId, electionKey));
+        handleLeadershipLoss(electionKey, state);
       }
 
       return resigned;
     } catch (JedisException e) {
-      log.severe(
-          String.format("Error resigning leadership for '%s': %s", electionKey, e.getMessage()));
-      return false;
+      log.log(Level.SEVERE, String.format("Error resigning leadership for '%s'", electionKey), e);
+      throw e;
     }
   }
 
@@ -528,6 +562,7 @@ public class LeaderElection implements Closeable {
 
       activeElections.clear();
       candidateElections.clear();
+      lastErrors.clear();
       leadershipCallbacks.clear();
       log.info(String.format("LeaderElection closed for node '%s'", nodeId));
     }
@@ -551,11 +586,15 @@ public class LeaderElection implements Closeable {
                   // Renewal failures are handled inside renewLeadership via
                   // handleLeadershipLoss; the boolean result is intentionally ignored.
                   renewLeadership(state.jedis, electionKey);
+                } catch (JedisException e) {
+                  // Already logged, recorded in lastErrors, and leadership loss handled by
+                  // renewLeadership.
                 } catch (Exception e) {
-                  log.severe(
-                      String.format(
-                          "Error in renewal task for '%s': %s", electionKey, e.getMessage()));
-                  handleLeadershipLoss(electionKey);
+                  log.log(
+                      Level.SEVERE,
+                      String.format("Error in renewal task for '%s'", electionKey),
+                      e);
+                  handleLeadershipLoss(electionKey, state);
                 }
               });
 
@@ -569,10 +608,10 @@ public class LeaderElection implements Closeable {
                 try {
                   tryBecomeLeader(jedis, electionKey);
                 } catch (Exception e) {
-                  log.fine(
-                      String.format(
-                          "Candidate acquisition attempt failed for '%s': %s",
-                          electionKey, e.getMessage()));
+                  log.log(
+                      Level.FINE,
+                      String.format("Candidate acquisition attempt failed for '%s'", electionKey),
+                      e);
                 }
               });
         },
@@ -590,6 +629,7 @@ public class LeaderElection implements Closeable {
    */
   public void stopParticipating(UnifiedJedis jedis, String electionKey) {
     candidateElections.remove(electionKey);
+    lastErrors.remove(electionKey);
     if (activeElections.containsKey(electionKey)) {
       resignLeadership(jedis, electionKey);
     }
@@ -598,13 +638,24 @@ public class LeaderElection implements Closeable {
   /**
    * @brief Handle loss of leadership for an election.
    * @param electionKey The election key for which leadership was lost
+   * @param expectedState The ElectionState instance that lost leadership
    */
-  private void handleLeadershipLoss(String electionKey) {
-    ElectionState state = activeElections.remove(electionKey);
-    if (state != null && state.wasLeader) {
-      state.wasLeader = false;
+  private void handleLeadershipLoss(String electionKey, ElectionState expectedState) {
+    if (activeElections.remove(electionKey, expectedState)) {
       log.warning(String.format("Node '%s' lost leadership for '%s'", nodeId, electionKey));
       notifyLeadershipChange(electionKey, false);
+    }
+  }
+
+  private void releaseIfOwned(
+      UnifiedJedis jedis, String redisKey, String value, String electionKey) {
+    try {
+      jedis.eval(RESIGN_SCRIPT, Collections.singletonList(redisKey), List.of(value));
+    } catch (JedisException e) {
+      log.log(
+          Level.WARNING,
+          String.format("Error releasing lease for '%s' after concurrent close", electionKey),
+          e);
     }
   }
 
@@ -619,19 +670,28 @@ public class LeaderElection implements Closeable {
     }
 
     // Invoke callbacks asynchronously to avoid blocking
-    renewalExecutor.execute(
-        () -> {
-          for (BiConsumer<String, Boolean> callback : leadershipCallbacks) {
-            try {
-              callback.accept(electionKey, isLeader);
-            } catch (Exception e) {
-              log.log(
-                  Level.SEVERE,
-                  String.format("Error in leadership callback for '%s'", electionKey),
-                  e);
+    try {
+      renewalExecutor.execute(
+          () -> {
+            for (BiConsumer<String, Boolean> callback : leadershipCallbacks) {
+              try {
+                callback.accept(electionKey, isLeader);
+              } catch (Exception e) {
+                log.log(
+                    Level.SEVERE,
+                    String.format("Error in leadership callback for '%s'", electionKey),
+                    e);
+              }
             }
-          }
-        });
+          });
+    } catch (RejectedExecutionException e) {
+      log.log(
+          Level.FINE,
+          String.format(
+              "Skipping leadership callback for '%s' (isLeader=%s) because executor is shut down",
+              electionKey, isLeader),
+          e);
+    }
   }
 
   /**

@@ -1402,4 +1402,46 @@ public class ServerInstanceTest {
         instance.indexCorrelatedInvocations(new java.net.URI("https://" + uuid));
     assertThat(correlatedInvocationsId).isEqualTo("https://" + uuid);
   }
+
+  @Test
+  public void startProceedsAndFailsOpenWhenLeaderElectionThrowsIOException() throws Exception {
+    Backplane failingLeaderBackplane = mock(Backplane.class);
+    when(failingLeaderBackplane.tryBecomeLeader(ServerInstance.ELECTION_KEY_DISPATCHEDMONITOR))
+        .thenThrow(new IOException("NOPERM"));
+    when(failingLeaderBackplane.isLeader(ServerInstance.ELECTION_KEY_DISPATCHEDMONITOR))
+        .thenThrow(new IOException("NOPERM"));
+    when(failingLeaderBackplane.scanDispatchedOperations(
+            anyString(), org.mockito.ArgumentMatchers.anyInt()))
+        .thenReturn(new Backplane.ScanResult<>("0", ImmutableList.of()));
+
+    ActionCache actionCache =
+        new ShardActionCache(10L, failingLeaderBackplane, newDirectExecutorService());
+    ServerInstance monitorInstance =
+        new ServerInstance(
+            "shard-monitor",
+            failingLeaderBackplane,
+            actionCache,
+            /* runDispatchedMonitor= */ true,
+            /* dispatchedMonitorIntervalSeconds= */ 1,
+            /* runOperationQueuer= */ false,
+            /* maxBlobSize= */ 0,
+            /* maxCpu= */ 1,
+            /* maxRequeueAttempts= */ 1,
+            /* maxActionTimeout= */ Duration.getDefaultInstance(),
+            /* useDenyList= */ true,
+            /* mergeExecutions= */ true,
+            mockOnStop,
+            CacheBuilder.newBuilder().build(mockInstanceLoader),
+            /* actionCacheFetchService= */ listeningDecorator(newSingleThreadExecutor()),
+            false);
+    try {
+      monitorInstance.start("monitor/test:0000");
+      verify(failingLeaderBackplane, times(1))
+          .tryBecomeLeader(ServerInstance.ELECTION_KEY_DISPATCHEDMONITOR);
+      verify(failingLeaderBackplane, org.mockito.Mockito.timeout(5000).atLeastOnce())
+          .scanDispatchedOperations(anyString(), org.mockito.ArgumentMatchers.anyInt());
+    } finally {
+      monitorInstance.stop();
+    }
+  }
 }

@@ -116,6 +116,14 @@ java_test(
 )
 
 java_test(
+    name = "leaderelection",
+    size = "small",
+    srcs = ["LeaderElectionMockTest.java"],
+    test_class = "build.buildfarm.AllTests",
+    deps = COMMON_DEPS,
+)
+
+java_test(
     name = "leaderelection-redis",
     size = "small",
     srcs = ["LeaderElectionTest.java"],
