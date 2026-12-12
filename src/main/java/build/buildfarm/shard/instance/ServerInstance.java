@@ -16,6 +16,8 @@ package build.buildfarm.shard.instance;
 
 import static build.buildfarm.cas.ContentAddressableStorage.NOT_FOUND;
 import static build.buildfarm.cas.ContentAddressableStorage.OK;
+import static build.buildfarm.cas.ContentAddressableStorage.POPULATE_SIZE_FOR_HASH;
+import static build.buildfarm.cas.ContentAddressableStorage.filterMissingDigests;
 import static build.buildfarm.common.Actions.asExecutionStatus;
 import static build.buildfarm.common.Actions.checkPreconditionFailure;
 import static build.buildfarm.common.Actions.invalidActionVerboseMessage;
@@ -126,6 +128,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Stopwatch;
 import com.google.common.base.Strings;
 import com.google.common.cache.LoadingCache;
+import com.google.common.collect.FluentIterable;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Sets;
@@ -835,9 +838,9 @@ public class ServerInstance extends NodeInstance {
       throwIfUnchecked(e.getCause());
       throw new RuntimeException(e.getCause());
     }
-    if (digest.getSize() == -1) {
+    if (digest.getSize() == POPULATE_SIZE_FOR_HASH) {
       Digest responseDigest = Iterables.getOnlyElement(missingOrPopulated);
-      if (responseDigest.getSizeBytes() == -1) {
+      if (responseDigest.getSizeBytes() == POPULATE_SIZE_FOR_HASH) {
         return false;
       }
       result.mergeFrom(responseDigest);
@@ -915,15 +918,23 @@ public class ServerInstance extends NodeInstance {
     if (workers.isEmpty()) {
       return immediateFuture(nonEmptyDigests);
     }
+    // yup, need to filter and sort these so we know when we're done
+    Set<String> completeHashes =
+        FluentIterable.from(nonEmptyDigests)
+            .filter(digest -> digest.getSizeBytes() == POPULATE_SIZE_FOR_HASH)
+            .transform(Digest::getHash)
+            .toSet();
 
     // Search through all of the workers to decide which CAS blobs are missing.
     SettableFuture<Iterable<Digest>> missingDigestsFuture = SettableFuture.create();
     findMissingBlobsOnWorker(
         UUID.randomUUID().toString(),
         nonEmptyDigests,
+        completeHashes,
         digestFunction,
         workers,
-        ImmutableList.builder(),
+        /* responses= */ ImmutableList.builder(),
+        /* populatedDigests= */ ImmutableList.builder(),
         Iterables.size(nonEmptyDigests),
         Context.current().fixedContextExecutor(directExecutor()),
         missingDigestsFuture,
@@ -1070,9 +1081,11 @@ public class ServerInstance extends NodeInstance {
   private void findMissingBlobsOnWorker(
       String requestId,
       Iterable<Digest> blobDigests,
+      Set<String> completeHashes,
       DigestFunction.Value digestFunction,
       Deque<String> workers,
       ImmutableList.Builder<FindMissingResponseEntry> responses,
+      ImmutableList.Builder<Digest> populatedDigests,
       int originalSize,
       Executor executor,
       SettableFuture<Iterable<Digest>> missingDigestsFuture,
@@ -1087,8 +1100,14 @@ public class ServerInstance extends NodeInstance {
         new FutureCallback<>() {
           @Override
           public void onSuccess(Iterable<Digest> missingDigests) {
+            // filter digests for members of completeHashes
+            // any matching are added to the populatedDigests
+            // any not matching remain as missingDigests
+            missingDigests =
+                filterMissingDigests(missingDigests, completeHashes, populatedDigests::add);
+            // no more missingDigests means our result is set
             if (Iterables.isEmpty(missingDigests) || workers.isEmpty()) {
-              missingDigestsFuture.set(missingDigests);
+              missingDigestsFuture.set(Iterables.concat(populatedDigests.build(), missingDigests));
             } else {
               responses.add(
                   new FindMissingResponseEntry(
@@ -1099,9 +1118,11 @@ public class ServerInstance extends NodeInstance {
               findMissingBlobsOnWorker(
                   requestId,
                   missingDigests,
+                  completeHashes,
                   digestFunction,
                   workers,
                   responses,
+                  populatedDigests,
                   originalSize,
                   executor,
                   missingDigestsFuture,
@@ -1148,9 +1169,11 @@ public class ServerInstance extends NodeInstance {
                 findMissingBlobsOnWorker(
                     requestId,
                     blobDigests,
+                    completeHashes,
                     digestFunction,
                     workers,
                     responses,
+                    populatedDigests,
                     originalSize,
                     executor,
                     missingDigestsFuture,

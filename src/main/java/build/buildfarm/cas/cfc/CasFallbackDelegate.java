@@ -18,7 +18,7 @@ import build.bazel.remote.execution.v2.Compressor;
 import build.bazel.remote.execution.v2.DigestFunction;
 import build.buildfarm.cas.ContentAddressableStorage;
 import build.buildfarm.v1test.Digest;
-import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Iterables;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.NoSuchFileException;
@@ -86,11 +86,11 @@ public class CasFallbackDelegate {
    */
   public static Iterable<build.bazel.remote.execution.v2.Digest> findMissingBlobs(
       @Nullable ContentAddressableStorage delegate,
-      ImmutableList<build.bazel.remote.execution.v2.Digest> missingDigests,
+      Iterable<build.bazel.remote.execution.v2.Digest> missingDigests,
       DigestFunction.Value digestFunction)
       throws InterruptedException {
     // skip calling the fallback CAS if it does not exist or we already found the digests
-    if (delegate == null || missingDigests.isEmpty()) {
+    if (delegate == null || Iterables.isEmpty(missingDigests)) {
       return missingDigests;
     }
 
