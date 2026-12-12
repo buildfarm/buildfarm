@@ -83,6 +83,7 @@ import com.github.benmanes.caffeine.cache.Caffeine;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.cache.CacheLoader;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Maps;
@@ -1249,6 +1250,193 @@ public class ServerInstanceTest {
 
     verify(mockBackplane, atLeastOnce()).getStorageWorkers();
     verify(mockInstanceLoader, atLeastOnce()).load(eq(workerName));
+  }
+
+  private static Digest unknownSizeDigest(Digest digest) {
+    return digest.toBuilder().setSizeBytes(-1).build();
+  }
+
+  private static StubInstance mockWorkerWithBlobs(
+      Map<String, Long> workerBlobs, List<List<Digest>> recordedRequests) {
+    StubInstance worker = mock(StubInstance.class);
+    doAnswer(
+            (Answer<ListenableFuture<Iterable<Digest>>>)
+                invocation -> {
+                  Iterable<Digest> digests = invocation.getArgument(0);
+                  List<Digest> requestCopy = ImmutableList.copyOf(digests);
+                  recordedRequests.add(requestCopy);
+                  return immediateFuture(
+                      requestCopy.stream()
+                          .map(digest -> findMissingWithUnknown(digest, workerBlobs))
+                          .filter(notNull())
+                          .collect(Collectors.toList()));
+                })
+        .when(worker)
+        .findMissingBlobs(
+            any(Iterable.class), any(DigestFunction.Value.class), any(RequestMetadata.class));
+    return worker;
+  }
+
+  @Test
+  public void containsBlobReflectsPopulatedDigestAcrossMultipleWorkers() throws Exception {
+    ByteString blob = ByteString.copyFromUtf8("replicatedBlob");
+    build.buildfarm.v1test.Digest actualDigest = DIGEST_UTIL.compute(blob);
+    build.buildfarm.v1test.Digest searchDigest = DIGEST_UTIL.build(actualDigest.getHash(), -1);
+
+    Map<String, Long> workerBlobs = ImmutableMap.of(actualDigest.getHash(), actualDigest.getSize());
+    List<List<Digest>> recordedRequests = new ArrayList<>();
+    StubInstance worker1 = mockWorkerWithBlobs(workerBlobs, recordedRequests);
+    StubInstance worker2 = mockWorkerWithBlobs(workerBlobs, recordedRequests);
+
+    when(mockInstanceLoader.load(eq("worker1"))).thenReturn(worker1);
+    when(mockInstanceLoader.load(eq("worker2"))).thenReturn(worker2);
+    when(mockBackplane.getStorageWorkers()).thenReturn(shardWorkers("worker1", "worker2"));
+
+    Digest.Builder result = Digest.newBuilder();
+    boolean contains =
+        instance.containsBlob(searchDigest, result, RequestMetadata.getDefaultInstance());
+
+    assertThat(contains).isTrue();
+    assertThat(result.build()).isEqualTo(DigestUtil.toDigest(actualDigest));
+    assertThat(recordedRequests).hasSize(1);
+    assertThat(recordedRequests.get(0)).containsExactly(DigestUtil.toDigest(searchDigest));
+  }
+
+  @Test
+  public void findMissingBlobsPopulatesUnknownSizeAcrossMultipleWorkers() throws Exception {
+    Digest blobA = DigestUtil.toDigest(DIGEST_UTIL.compute(ByteString.copyFromUtf8("blobA")));
+    Digest blobB = DigestUtil.toDigest(DIGEST_UTIL.compute(ByteString.copyFromUtf8("blobB")));
+    Digest sharedBlob =
+        DigestUtil.toDigest(DIGEST_UTIL.compute(ByteString.copyFromUtf8("sharedBlob")));
+    Digest missingUnknown =
+        unknownSizeDigest(
+            DigestUtil.toDigest(DIGEST_UTIL.compute(ByteString.copyFromUtf8("missingUnknown"))));
+    Digest missingKnown =
+        DigestUtil.toDigest(DIGEST_UTIL.compute(ByteString.copyFromUtf8("missingKnown")));
+
+    Digest queryA = unknownSizeDigest(blobA);
+    Digest queryB = unknownSizeDigest(blobB);
+    Digest queryShared = unknownSizeDigest(sharedBlob);
+
+    List<List<Digest>> recordedRequests = new ArrayList<>();
+    StubInstance worker1 =
+        mockWorkerWithBlobs(
+            ImmutableMap.of(
+                blobA.getHash(), blobA.getSizeBytes(),
+                sharedBlob.getHash(), sharedBlob.getSizeBytes()),
+            recordedRequests);
+    StubInstance worker2 =
+        mockWorkerWithBlobs(
+            ImmutableMap.of(
+                blobB.getHash(), blobB.getSizeBytes(),
+                sharedBlob.getHash(), sharedBlob.getSizeBytes()),
+            recordedRequests);
+
+    when(mockInstanceLoader.load(eq("worker1"))).thenReturn(worker1);
+    when(mockInstanceLoader.load(eq("worker2"))).thenReturn(worker2);
+    when(mockBackplane.getStorageWorkers()).thenReturn(shardWorkers("worker1", "worker2"));
+
+    Iterable<Digest> result =
+        instance
+            .findMissingBlobs(
+                ImmutableList.of(queryA, queryB, queryShared, missingUnknown, missingKnown),
+                DIGEST_UTIL.getDigestFunction(),
+                RequestMetadata.getDefaultInstance())
+            .get();
+
+    assertThat(result).containsExactly(blobA, blobB, sharedBlob, missingUnknown, missingKnown);
+    assertThat(recordedRequests).hasSize(2);
+    // The second worker must only receive the digests still missing after the first worker,
+    // never already-populated concrete digests from the first worker.
+    assertThat(recordedRequests.get(1)).hasSize(3);
+    assertThat(recordedRequests.get(1)).doesNotContain(blobA);
+    assertThat(recordedRequests.get(1)).doesNotContain(blobB);
+    assertThat(recordedRequests.get(1)).doesNotContain(sharedBlob);
+    assertThat(recordedRequests.get(1)).doesNotContain(queryShared);
+  }
+
+  @Test
+  public void findMissingBlobsPopulatesUnknownSizeShortCircuitsRemainingWorkers() throws Exception {
+    Digest blobA = DigestUtil.toDigest(DIGEST_UTIL.compute(ByteString.copyFromUtf8("blobA")));
+    Digest blobB = DigestUtil.toDigest(DIGEST_UTIL.compute(ByteString.copyFromUtf8("blobB")));
+
+    List<List<Digest>> recordedRequests = new ArrayList<>();
+    StubInstance worker1 =
+        mockWorkerWithBlobs(
+            ImmutableMap.of(blobA.getHash(), blobA.getSizeBytes()), recordedRequests);
+    StubInstance worker2 =
+        mockWorkerWithBlobs(
+            ImmutableMap.of(blobB.getHash(), blobB.getSizeBytes()), recordedRequests);
+    StubInstance worker3 =
+        mockWorkerWithBlobs(
+            ImmutableMap.of(
+                blobA.getHash(), blobA.getSizeBytes(),
+                blobB.getHash(), blobB.getSizeBytes()),
+            recordedRequests);
+
+    when(mockInstanceLoader.load(eq("worker1"))).thenReturn(worker1);
+    when(mockInstanceLoader.load(eq("worker2"))).thenReturn(worker2);
+    when(mockInstanceLoader.load(eq("worker3"))).thenReturn(worker3);
+    when(mockBackplane.getStorageWorkers())
+        .thenReturn(shardWorkers("worker1", "worker2", "worker3"));
+
+    Iterable<Digest> result =
+        instance
+            .findMissingBlobs(
+                ImmutableList.of(unknownSizeDigest(blobA), unknownSizeDigest(blobB)),
+                DIGEST_UTIL.getDigestFunction(),
+                RequestMetadata.getDefaultInstance())
+            .get();
+
+    assertThat(result).containsExactly(blobA, blobB);
+    // Regardless of worker shuffle order, both digests are populated within at most two workers.
+    assertThat(recordedRequests.size()).isAtMost(2);
+  }
+
+  @Test
+  public void findMissingBlobsPopulatesUnknownSizePreservesPopulatedDigestsAcrossWorkerRetry()
+      throws Exception {
+    Digest blobA = DigestUtil.toDigest(DIGEST_UTIL.compute(ByteString.copyFromUtf8("blobA")));
+    Digest blobB = DigestUtil.toDigest(DIGEST_UTIL.compute(ByteString.copyFromUtf8("blobB")));
+    Digest sharedBlob =
+        DigestUtil.toDigest(DIGEST_UTIL.compute(ByteString.copyFromUtf8("sharedBlob")));
+
+    List<List<Digest>> recordedRequests = new ArrayList<>();
+    StubInstance worker1 =
+        mockWorkerWithBlobs(
+            ImmutableMap.of(
+                blobA.getHash(), blobA.getSizeBytes(),
+                sharedBlob.getHash(), sharedBlob.getSizeBytes()),
+            recordedRequests);
+    StubInstance failingWorker = mock(StubInstance.class);
+    when(failingWorker.findMissingBlobs(
+            any(Iterable.class), any(DigestFunction.Value.class), any(RequestMetadata.class)))
+        .thenReturn(Futures.immediateFailedFuture(Status.UNAVAILABLE.asException()));
+    StubInstance worker3 =
+        mockWorkerWithBlobs(
+            ImmutableMap.of(
+                blobB.getHash(), blobB.getSizeBytes(),
+                sharedBlob.getHash(), sharedBlob.getSizeBytes()),
+            recordedRequests);
+
+    when(mockInstanceLoader.load(eq("worker1"))).thenReturn(worker1);
+    when(mockInstanceLoader.load(eq("failingWorker"))).thenReturn(failingWorker);
+    when(mockInstanceLoader.load(eq("worker3"))).thenReturn(worker3);
+    when(mockBackplane.getStorageWorkers())
+        .thenReturn(shardWorkers("worker1", "failingWorker", "worker3"));
+
+    Iterable<Digest> result =
+        instance
+            .findMissingBlobs(
+                ImmutableList.of(
+                    unknownSizeDigest(blobA),
+                    unknownSizeDigest(blobB),
+                    unknownSizeDigest(sharedBlob)),
+                DIGEST_UTIL.getDigestFunction(),
+                RequestMetadata.getDefaultInstance())
+            .get();
+
+    assertThat(result).containsExactly(blobA, blobB, sharedBlob);
   }
 
   @Test

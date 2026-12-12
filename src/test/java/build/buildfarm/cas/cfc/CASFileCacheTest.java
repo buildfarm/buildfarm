@@ -14,6 +14,7 @@
 
 package build.buildfarm.cas.cfc;
 
+import static build.buildfarm.cas.ContentAddressableStorage.POPULATE_SIZE_FOR_HASH;
 import static build.buildfarm.common.io.Utils.getInterruptiblyOrIOException;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.truth.Truth.assertThat;
@@ -32,6 +33,7 @@ import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -113,6 +115,7 @@ import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 import org.mockito.stubbing.Answer;
@@ -1718,6 +1721,99 @@ class CASFileCacheTest {
         Iterables.getOnlyElement(
             fileCache.findMissingBlobs(digests, queryDigest.getDigestFunction()));
     assertThat(responseDigest).isEqualTo(DigestUtil.toDigest(blob.getDigest()));
+  }
+
+  private void stubDelegateFindMissingBlobs(Map<String, Long> delegateBlobs)
+      throws InterruptedException {
+    doAnswer(
+            (Answer<Iterable<build.bazel.remote.execution.v2.Digest>>)
+                invocation -> {
+                  Iterable<build.bazel.remote.execution.v2.Digest> requested =
+                      invocation.getArgument(0);
+                  ImmutableList.Builder<build.bazel.remote.execution.v2.Digest> missing =
+                      ImmutableList.builder();
+                  for (build.bazel.remote.execution.v2.Digest digest : requested) {
+                    Long size = delegateBlobs.get(digest.getHash());
+                    if (digest.getSizeBytes() == POPULATE_SIZE_FOR_HASH) {
+                      missing.add(
+                          size != null ? digest.toBuilder().setSizeBytes(size).build() : digest);
+                    } else if (size == null || !size.equals(digest.getSizeBytes())) {
+                      missing.add(digest);
+                    }
+                  }
+                  return missing.build();
+                })
+        .when(delegate)
+        .findMissingBlobs(any(Iterable.class), any(DigestFunction.Value.class));
+  }
+
+  @Test
+  public void findMissingBlobsPopulatesUnknownSizeWithoutQueryingDelegateWhenFoundLocally()
+      throws Exception {
+    Blob blob = new Blob(ByteString.copyFromUtf8("local-and-delegate-content"), DIGEST_UTIL);
+    fileCache.put(blob);
+
+    build.bazel.remote.execution.v2.Digest expectedDigest = DigestUtil.toDigest(blob.getDigest());
+    build.bazel.remote.execution.v2.Digest queryDigest =
+        expectedDigest.toBuilder().setSizeBytes(POPULATE_SIZE_FOR_HASH).build();
+
+    // Simulate a fallback delegate that also holds the blob: if queried with the concrete digest,
+    // a real CAS omits it from the missing list.
+    stubDelegateFindMissingBlobs(
+        ImmutableMap.of(expectedDigest.getHash(), expectedDigest.getSizeBytes()));
+
+    Iterable<build.bazel.remote.execution.v2.Digest> response =
+        fileCache.findMissingBlobs(
+            ImmutableList.of(queryDigest), blob.getDigest().getDigestFunction());
+
+    assertThat(response).containsExactly(expectedDigest);
+    verify(delegate, never())
+        .findMissingBlobs(any(Iterable.class), any(DigestFunction.Value.class));
+  }
+
+  @Test
+  public void findMissingBlobsPopulatesUnknownSizeAcrossLocalAndDelegate() throws Exception {
+    Blob localBlob = new Blob(ByteString.copyFromUtf8("local-blob"), DIGEST_UTIL);
+    Blob delegateBlob = new Blob(ByteString.copyFromUtf8("delegate-blob"), DIGEST_UTIL);
+    Blob missingUnknownBlob = new Blob(ByteString.copyFromUtf8("missing-unknown"), DIGEST_UTIL);
+    Blob missingKnownBlob = new Blob(ByteString.copyFromUtf8("missing-known"), DIGEST_UTIL);
+    fileCache.put(localBlob);
+
+    build.bazel.remote.execution.v2.Digest localActual = DigestUtil.toDigest(localBlob.getDigest());
+    build.bazel.remote.execution.v2.Digest delegateActual =
+        DigestUtil.toDigest(delegateBlob.getDigest());
+    build.bazel.remote.execution.v2.Digest localQuery =
+        localActual.toBuilder().setSizeBytes(POPULATE_SIZE_FOR_HASH).build();
+    build.bazel.remote.execution.v2.Digest delegateQuery =
+        delegateActual.toBuilder().setSizeBytes(POPULATE_SIZE_FOR_HASH).build();
+    build.bazel.remote.execution.v2.Digest missingUnknownQuery =
+        DigestUtil.toDigest(missingUnknownBlob.getDigest()).toBuilder()
+            .setSizeBytes(POPULATE_SIZE_FOR_HASH)
+            .build();
+    build.bazel.remote.execution.v2.Digest missingKnownQuery =
+        DigestUtil.toDigest(missingKnownBlob.getDigest());
+
+    // Delegate holds both localBlob and delegateBlob.
+    stubDelegateFindMissingBlobs(
+        ImmutableMap.of(
+            localActual.getHash(), localActual.getSizeBytes(),
+            delegateActual.getHash(), delegateActual.getSizeBytes()));
+
+    Iterable<build.bazel.remote.execution.v2.Digest> response =
+        fileCache.findMissingBlobs(
+            ImmutableList.of(localQuery, delegateQuery, missingUnknownQuery, missingKnownQuery),
+            DIGEST_UTIL.getDigestFunction());
+
+    assertThat(response)
+        .containsExactly(localActual, delegateActual, missingUnknownQuery, missingKnownQuery);
+
+    @SuppressWarnings("unchecked")
+    ArgumentCaptor<Iterable<build.bazel.remote.execution.v2.Digest>> delegateQueryCaptor =
+        ArgumentCaptor.forClass(Iterable.class);
+    verify(delegate, times(1))
+        .findMissingBlobs(delegateQueryCaptor.capture(), eq(DIGEST_UTIL.getDigestFunction()));
+    assertThat(delegateQueryCaptor.getValue())
+        .containsExactly(delegateQuery, missingUnknownQuery, missingKnownQuery);
   }
 
   @Test
