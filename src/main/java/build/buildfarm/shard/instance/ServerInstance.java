@@ -40,7 +40,6 @@ import static com.google.common.util.concurrent.Futures.whenAllComplete;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static com.google.common.util.concurrent.MoreExecutors.listeningDecorator;
 import static java.lang.String.format;
-import static java.util.concurrent.Executors.newFixedThreadPool;
 import static java.util.concurrent.Executors.newSingleThreadExecutor;
 import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
 import static java.util.concurrent.TimeUnit.MICROSECONDS;
@@ -114,7 +113,6 @@ import build.buildfarm.v1test.DispatchedOperation;
 import build.buildfarm.v1test.ExecuteEntry;
 import build.buildfarm.v1test.GetClientStartTimeRequest;
 import build.buildfarm.v1test.GetClientStartTimeResult;
-import build.buildfarm.v1test.ProfiledQueuedOperationMetadata;
 import build.buildfarm.v1test.QueueEntry;
 import build.buildfarm.v1test.QueueStatus;
 import build.buildfarm.v1test.QueuedOperation;
@@ -131,6 +129,7 @@ import com.google.common.cache.LoadingCache;
 import com.google.common.collect.FluentIterable;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Iterables;
+import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import com.google.common.util.concurrent.FutureCallback;
 import com.google.common.util.concurrent.Futures;
@@ -186,8 +185,12 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
@@ -206,8 +209,6 @@ public class ServerInstance extends NodeInstance {
   private static final String TIMEOUT_OUT_OF_BOUNDS =
       "A timeout specified is out of bounds with a configured range";
 
-  private static final int TRANSFORM_TOKENS = 256;
-
   // Prometheus metrics
   private static final Counter executionSuccess =
       Counter.build().name("execution_success").help("Execution success.").register();
@@ -215,6 +216,75 @@ public class ServerInstance extends NodeInstance {
       Counter.build().name("merged_executions").help("Merged executions.").register();
   private static final Gauge preQueueSize =
       Gauge.build().name("pre_queue_size").help("Pre queue size.").register();
+  // Metrics about the operation queuer, which transforms prequeued operations into queue entries
+  private static final Gauge transformTokensInUse =
+      Gauge.build()
+          .name("transform_tokens_in_use")
+          .help("Prequeue transforms in flight on this server, each holding a transform token.")
+          .register();
+  private static final Gauge transformTokensCapacity =
+      Gauge.build()
+          .name("transform_tokens_capacity")
+          .help("Maximum prequeue transforms in flight on this server.")
+          .register();
+  private static final Gauge directoryFetchesInFlight =
+      Gauge.build()
+          .name("operation_transform_directory_fetches_in_flight")
+          .help(
+              "Fetches of input tree directories missing from the directory cache, in flight"
+                  + " across all prequeue transforms.")
+          .register();
+  private static final Gauge directoryFetchesCapacity =
+      Gauge.build()
+          .name("operation_transform_directory_fetches_capacity")
+          .help(
+              "Maximum fetches of input tree directories in flight across all prequeue"
+                  + " transforms.")
+          .register();
+  private static final Counter directoryCacheLookups =
+      Counter.build()
+          .name("directory_cache_lookups")
+          .labelNames("result")
+          .help("Directory cache lookups by result: hit, or miss (fetched from a worker).")
+          .register();
+  private static final Histogram operationQueuerWaitSeconds =
+      Histogram.build()
+          .name("operation_queuer_wait_seconds")
+          .labelNames("phase")
+          .buckets(
+              0.0001, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5,
+              10, 30, 60)
+          .help(
+              "Time the operation queuer thread spent waiting per iteration: for a free transform"
+                  + " token (token), for the queue to accept work (can_queue), and to pop the"
+                  + " prequeue (deprequeue).")
+          .register();
+  private static final Histogram operationTransformPhaseSeconds =
+      Histogram.build()
+          .name("operation_transform_phase_seconds")
+          .labelNames("phase")
+          .buckets(
+              0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30,
+              60)
+          .help(
+              "Time a prequeue transform spent in each phase: check_cache, action, tree (input"
+                  + " tree and command), serialize, validate, upload, and queue.")
+          .register();
+  private static final Histogram operationTransformTreeDirectories =
+      Histogram.build()
+          .name("operation_transform_tree_directories")
+          .buckets(1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 25000)
+          .help("Directories in each transformed operation's input tree.")
+          .register();
+  private static final Histogram operationTransformSeconds =
+      Histogram.build()
+          .name("operation_transform_seconds")
+          .labelNames("result")
+          .buckets(0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300)
+          .help(
+              "Time from popping an operation off the prequeue until its transform finished and"
+                  + " it was queued (result=success) or failed (result=failure).")
+          .register();
   private static final Counter casHitCounter =
       Counter.build()
           .name("cas_hit")
@@ -291,8 +361,23 @@ public class ServerInstance extends NodeInstance {
   private final ScheduledExecutorService contextDeadlineScheduler =
       newSingleThreadScheduledExecutor();
   private final ExecutorService operationDeletionService = newSingleThreadExecutor();
+  private final int transformTokens = configs.getServer().getOperationTransformMaxInFlight();
+  // Bounds the fetches of input tree directories missing from the directory cache across all
+  // transforms, so that a full set of transform tokens on a cold cache does not multiply into
+  // tokens * operationTransformTreeFetchParallelism concurrent Redis and worker requests. Fair, so
+  // one transform's fetches are not starved by others.
+  private final int directoryFetchPermits =
+      Math.max(1, configs.getServer().getOperationTransformMaxConcurrentDirectoryFetches());
+  private final Semaphore directoryFetchSemaphore = new Semaphore(directoryFetchPermits, true);
   private final BlockingQueue<Object> transformTokensQueue =
-      new LinkedBlockingQueue<>(TRANSFORM_TOKENS);
+      new LinkedBlockingQueue<>(transformTokens);
+  // Each prequeued operation is transformed by blocking code on its own virtual thread, as are its
+  // concurrent fetches of input tree directories missing from the directory cache. Blocking is
+  // cheap there, so a transform needs no chain of callbacks through a shared platform thread pool.
+  private final ListeningExecutorService transformExecutor =
+      listeningDecorator(
+          Executors.newThreadPerTaskExecutor(
+              Thread.ofVirtual().name("operation-transform-", 0).factory()));
   private final ExecutorService transformPollerExecutor;
   private final boolean useDenyList;
   private final boolean mergeExecutions;
@@ -553,7 +638,25 @@ public class ServerInstance extends NodeInstance {
     }
 
     if (runOperationQueuer) {
-      transformPollerExecutor = newFixedThreadPool(TRANSFORM_TOKENS);
+      transformPollerExecutor =
+          Executors.newThreadPerTaskExecutor(
+              Thread.ofVirtual().name("transform-poller-", 0).factory());
+      transformTokensCapacity.set(transformTokens);
+      directoryFetchesCapacity.set(directoryFetchPermits);
+      directoryFetchesInFlight.setChild(
+          new Gauge.Child() {
+            @Override
+            public double get() {
+              return directoryFetchPermits - directoryFetchSemaphore.availablePermits();
+            }
+          });
+      transformTokensInUse.setChild(
+          new Gauge.Child() {
+            @Override
+            public double get() {
+              return transformTokensQueue.size();
+            }
+          });
 
       operationQueuer =
           new Thread(
@@ -563,8 +666,14 @@ public class ServerInstance extends NodeInstance {
                 ListenableFuture<Void> iterate() throws IOException, InterruptedException {
                   ensureCanQueue(stopwatch); // wait for transition to canQueue state
                   long canQueueUSecs = stopwatch.elapsed(MICROSECONDS);
+                  operationQueuerWaitSeconds.labels("can_queue").observe(canQueueUSecs / 1e6);
                   stopwatch.stop();
+                  long deprequeueStartNanos = System.nanoTime();
                   ExecuteEntry executeEntry = backplane.deprequeueOperation();
+                  long transformStartNanos = System.nanoTime();
+                  operationQueuerWaitSeconds
+                      .labels("deprequeue")
+                      .observe((transformStartNanos - deprequeueStartNanos) / 1e9);
                   stopwatch.start();
                   if (executeEntry == null) {
                     log.log(Level.SEVERE, "OperationQueuer: Got null from deprequeue...");
@@ -626,12 +735,17 @@ public class ServerInstance extends NodeInstance {
                         new FutureCallback<>() {
                           @Override
                           public void onSuccess(Void result) {
+                            operationTransformSeconds
+                                .labels("success")
+                                .observe((System.nanoTime() - transformStartNanos) / 1e9);
                             log.log(Level.FINER, "successfully queued " + operationName);
-                            // nothing
                           }
 
                           @Override
                           public void onFailure(Throwable t) {
+                            operationTransformSeconds
+                                .labels("failure")
+                                .observe((System.nanoTime() - transformStartNanos) / 1e9);
                             queueFailureCounter.inc();
                             log.log(Level.SEVERE, "error queueing " + operationName, t);
                           }
@@ -658,7 +772,11 @@ public class ServerInstance extends NodeInstance {
                 public void run() {
                   log.log(Level.FINER, "OperationQueuer: Running");
                   try {
+                    long tokenWaitStartNanos = System.nanoTime();
                     while (transformTokensQueue.offer(new Object(), 5, MINUTES)) {
+                      operationQueuerWaitSeconds
+                          .labels("token")
+                          .observe((System.nanoTime() - tokenWaitStartNanos) / 1e9);
                       stopwatch.start();
                       try {
                         iterate()
@@ -679,6 +797,7 @@ public class ServerInstance extends NodeInstance {
                         // problems interacting with backplane
                       } finally {
                         stopwatch.reset();
+                        tokenWaitStartNanos = System.nanoTime();
                       }
                     }
                     log.severe("OperationQueuer: Transform lease token timed out");
@@ -806,6 +925,10 @@ public class ServerInstance extends NodeInstance {
       log.log(Level.SEVERE, "Could not shut down operation transform service");
     }
     operationTransformService.shutdownNow();
+    transformExecutor.shutdownNow();
+    if (!transformExecutor.awaitTermination(10, SECONDS)) {
+      log.log(Level.SEVERE, "Could not shut down operation transform executor");
+    }
     if (!actionCacheFetchService.awaitTermination(10, SECONDS)) {
       log.log(Level.SEVERE, "Could not shut down action cache fetch service");
     }
@@ -1675,8 +1798,10 @@ public class ServerInstance extends NodeInstance {
       return immediateFuture(Directory.getDefaultInstance());
     }
 
+    boolean[] missed = {false};
     BiFunction<build.buildfarm.v1test.Digest, Executor, CompletableFuture<Directory>> getCallback =
         (digest, executor) -> {
+          missed[0] = true;
           log.log(
               Level.FINER,
               format(
@@ -1690,7 +1815,9 @@ public class ServerInstance extends NodeInstance {
           return toCompletableFuture(fetcher.get());
         };
 
-    return toListenableFuture(directoryCache.get(directoryBlobDigest, getCallback));
+    CompletableFuture<Directory> directory = directoryCache.get(directoryBlobDigest, getCallback);
+    directoryCacheLookups.labels(missed[0] ? "miss" : "hit").inc();
+    return toListenableFuture(directory);
   }
 
   @Override
@@ -2667,6 +2794,41 @@ public class ServerInstance extends NodeInstance {
 
   @VisibleForTesting
   public ListenableFuture<Void> queue(ExecuteEntry executeEntry, Poller poller, Duration timeout) {
+    SettableFuture<Void> queueFuture = SettableFuture.create();
+    Runnable transform =
+        Context.current()
+            .wrap(
+                () -> {
+                  try {
+                    queueBlocking(executeEntry, poller, timeout, queueFuture);
+                  } catch (Throwable t) {
+                    // queueBlocking completes queueFuture on every path it handles. This only
+                    // guards against a bug there, so the caller's transform token is returned.
+                    queueFuture.setException(t);
+                  }
+                });
+    try {
+      transformExecutor.execute(transform);
+    } catch (RejectedExecutionException e) {
+      queueFuture.setException(e);
+    }
+    return queueFuture;
+  }
+
+  /**
+   * Transforms a prequeued operation into a queue entry: check the action cache, fetch the action,
+   * command and input tree, build and validate the QueuedOperation, upload it, and queue it.
+   *
+   * <p>Runs on its own virtual thread from {@link #queue}, so it blocks on each step. Completes
+   * {@code queueFuture} on every path: set on success or a cache hit, failed through {@link
+   * #failQueue} (which also errors the operation) on a transform failure, and failed without
+   * erroring the operation on interrupt, as happens on shutdown.
+   */
+  private void queueBlocking(
+      ExecuteEntry executeEntry,
+      Poller poller,
+      Duration timeout,
+      SettableFuture<Void> queueFuture) {
     build.buildfarm.v1test.Digest actionDigest = executeEntry.getActionDigest();
     ExecuteOperationMetadata metadata =
         ExecuteOperationMetadata.newBuilder()
@@ -2680,259 +2842,340 @@ public class ServerInstance extends NodeInstance {
             .setName(executeEntry.getOperationName())
             .setMetadata(Any.pack(metadata))
             .build();
-    ActionKey actionKey = DigestUtil.asActionKey(actionDigest);
-
-    Stopwatch stopwatch = Stopwatch.createStarted();
-    ListenableFuture<Boolean> cachedResultFuture;
-    if (executeEntry.getSkipCacheLookup()) {
-      cachedResultFuture = immediateFuture(false);
-    } else {
-      cachedResultFuture =
-          checkCacheFuture(actionKey, operation, executeEntry.getRequestMetadata());
-    }
-    return transformAsync(
-        cachedResultFuture,
-        (cachedResult) -> {
-          if (cachedResult) {
-            poller.pause();
-            long checkCacheUSecs = stopwatch.elapsed(MICROSECONDS);
-            log.log(
-                Level.FINER,
-                format(
-                    "ServerInstance(%s): checkCache(%s): %sus elapsed",
-                    getName(), operation.getName(), checkCacheUSecs));
-            return IMMEDIATE_VOID_FUTURE;
-          }
-          return transformAndQueue(executeEntry, poller, operation, stopwatch, timeout);
-        },
-        operationTransformService);
-  }
-
-  private ListenableFuture<Void> transformAndQueue(
-      ExecuteEntry executeEntry,
-      Poller poller,
-      Operation operation,
-      Stopwatch stopwatch,
-      Duration timeout) {
-    long checkCacheUSecs = stopwatch.elapsed(MICROSECONDS);
-    ExecuteOperationMetadata metadata;
-    try {
-      metadata = operation.getMetadata().unpack(ExecuteOperationMetadata.class);
-    } catch (InvalidProtocolBufferException e) {
-      return immediateFailedFuture(e);
-    }
-    build.buildfarm.v1test.Digest actionDigest = executeEntry.getActionDigest();
-    DigestUtil digestUtil = new DigestUtil(HashFunction.get(actionDigest.getDigestFunction()));
-    SettableFuture<Void> queueFuture = SettableFuture.create();
-    log.log(
-        Level.FINER,
-        format(
-            "ServerInstance(%s): queue(%s): fetching action %s",
-            getName(), operation.getName(), actionDigest.getHash()));
     RequestMetadata requestMetadata = executeEntry.getRequestMetadata();
-    ListenableFuture<Action> actionFuture =
-        catchingAsync(
-            transformAsync(
-                expectAction(actionDigest, requestMetadata),
-                (action) -> {
-                  if (action == null) {
-                    throw Status.NOT_FOUND.asException();
-                  } else if (action.getDoNotCache()) {
-                    // invalidate our action cache result as well as watcher owner
-                    actionCache.invalidate(DigestUtil.asActionKey(actionDigest));
-                    QueuedOperationMetadata actionMetadata =
-                        QueuedOperationMetadata.newBuilder()
-                            .setExecuteOperationMetadata(metadata)
-                            .setAction(action)
-                            .setRequestMetadata(requestMetadata)
-                            .build();
-                    backplane.putOperation(
-                        operation.toBuilder().setMetadata(Any.pack(actionMetadata)).build(),
-                        metadata.getStage());
-                  }
-                  return immediateFuture(action);
-                },
-                operationTransformService),
-            StatusException.class,
-            (e) -> {
-              Status st = Status.fromThrowable(e);
-              if (st.getCode() == Code.NOT_FOUND) {
-                PreconditionFailure.Builder preconditionFailure = PreconditionFailure.newBuilder();
-                preconditionFailure
-                    .addViolationsBuilder()
-                    .setType(VIOLATION_TYPE_MISSING)
-                    .setSubject("blobs/" + DigestUtil.toString(actionDigest))
-                    .setDescription(MISSING_ACTION);
-                checkPreconditionFailure(actionDigest, preconditionFailure.build());
-              }
-              throw st.asRuntimeException();
-            },
-            operationTransformService);
-    QueuedOperation.Builder queuedOperationBuilder = QueuedOperation.newBuilder();
-    ListenableFuture<ProfiledQueuedOperationMetadata.Builder> queuedFuture =
-        transformAsync(
-            actionFuture,
-            (action) -> {
-              log.log(
-                  Level.FINER,
-                  format(
-                      "ServerInstance(%s): queue(%s): fetched action %s transforming"
-                          + " queuedOperation",
-                      getName(), operation.getName(), actionDigest.getHash()));
-              Stopwatch transformStopwatch = Stopwatch.createStarted();
-              return transform(
-                  transformQueuedOperation(
-                      operation.getName(),
-                      action,
-                      DigestUtil.fromDigest(
-                          action.getCommandDigest(), actionDigest.getDigestFunction()),
-                      DigestUtil.fromDigest(
-                          action.getInputRootDigest(), actionDigest.getDigestFunction()),
-                      queuedOperationBuilder,
-                      operationTransformService,
-                      requestMetadata),
-                  (queuedOperation) ->
-                      ProfiledQueuedOperationMetadata.newBuilder()
-                          .setQueuedOperation(queuedOperation)
-                          .setQueuedOperationMetadata(
-                              buildQueuedOperationMetadata(
-                                  action,
-                                  metadata,
-                                  requestMetadata,
-                                  digestUtil.compute(queuedOperation)))
-                          .setTransformedIn(
-                              Durations.fromMicros(transformStopwatch.elapsed(MICROSECONDS))),
-                  operationTransformService);
-            },
-            operationTransformService);
-    ListenableFuture<ProfiledQueuedOperationMetadata.Builder> validatedFuture =
-        transformAsync(
-            queuedFuture,
-            (profiledQueuedMetadata) -> {
-              log.log(
-                  Level.FINER,
-                  format(
-                      "ServerInstance(%s): queue(%s): queuedOperation %s transformed, validating",
-                      getName(),
-                      operation.getName(),
-                      DigestUtil.toString(
-                          profiledQueuedMetadata
-                              .getQueuedOperationMetadata()
-                              .getQueuedOperationDigest())));
-              long startValidateUSecs = stopwatch.elapsed(MICROSECONDS);
-              /* sync, throws StatusException */
-              validateQueuedOperation(actionDigest, profiledQueuedMetadata.getQueuedOperation());
-              return immediateFuture(
-                  profiledQueuedMetadata.setValidatedIn(
-                      Durations.fromMicros(stopwatch.elapsed(MICROSECONDS) - startValidateUSecs)));
-            },
-            operationTransformService);
-    ListenableFuture<ProfiledQueuedOperationMetadata> queuedOperationCommittedFuture =
-        transformAsync(
-            validatedFuture,
-            (profiledQueuedMetadata) -> {
-              log.log(
-                  Level.FINER,
-                  format(
-                      "ServerInstance(%s): queue(%s): queuedOperation %s validated, uploading",
-                      getName(),
-                      operation.getName(),
-                      DigestUtil.toString(
-                          profiledQueuedMetadata
-                              .getQueuedOperationMetadata()
-                              .getQueuedOperationDigest())));
-              ByteString queuedOperationBlob =
-                  profiledQueuedMetadata.getQueuedOperation().toByteString();
-              build.buildfarm.v1test.Digest queuedOperationDigest =
-                  profiledQueuedMetadata.getQueuedOperationMetadata().getQueuedOperationDigest();
-              long startUploadUSecs = stopwatch.elapsed(MICROSECONDS);
-              return transform(
-                  retryWriteBlobFuture(
-                      queuedOperationDigest, queuedOperationBlob, requestMetadata, timeout, 5),
-                  (committedSize) ->
-                      profiledQueuedMetadata
-                          .setUploadedIn(
-                              Durations.fromMicros(
-                                  stopwatch.elapsed(MICROSECONDS) - startUploadUSecs))
-                          .build(),
-                  operationTransformService);
-            },
-            operationTransformService);
+    Stopwatch stopwatch = Stopwatch.createStarted();
+    try {
+      long phaseStart = System.nanoTime();
+      boolean cachedResult =
+          !executeEntry.getSkipCacheLookup()
+              && await(
+                  checkCacheFuture(
+                      DigestUtil.asActionKey(actionDigest), operation, requestMetadata));
+      phaseStart = observeTransformPhase("check_cache", phaseStart);
+      long checkCacheUSecs = stopwatch.elapsed(MICROSECONDS);
+      if (cachedResult) {
+        poller.pause();
+        log.log(
+            Level.FINER,
+            format(
+                "ServerInstance(%s): checkCache(%s): %sus elapsed",
+                getName(), operation.getName(), checkCacheUSecs));
+        queueFuture.set(null);
+        return;
+      }
 
-    // onQueue call?
-    addCallback(
-        queuedOperationCommittedFuture,
-        new FutureCallback<>() {
-          @Override
-          public void onSuccess(ProfiledQueuedOperationMetadata profiledQueuedMetadata) {
-            QueuedOperationMetadata queuedOperationMetadata =
-                profiledQueuedMetadata.getQueuedOperationMetadata();
-            Operation queueOperation =
-                operation.toBuilder().setMetadata(Any.pack(queuedOperationMetadata)).build();
-            QueueEntry queueEntry =
-                QueueEntry.newBuilder()
-                    .setExecuteEntry(executeEntry)
-                    .setQueuedOperationDigest(queuedOperationMetadata.getQueuedOperationDigest())
-                    .setPlatform(
-                        queuedOperationPlatform(profiledQueuedMetadata.getQueuedOperation()))
-                    .build();
-            try {
-              ensureCanQueue(stopwatch);
-              long startQueueUSecs = stopwatch.elapsed(MICROSECONDS);
-              poller.pause();
-              backplane.queue(queueEntry, queueOperation);
-              long elapsedUSecs = stopwatch.elapsed(MICROSECONDS);
-              long queueUSecs = elapsedUSecs - startQueueUSecs;
-              log.log(
-                  Level.FINER,
-                  format(
-                      "ServerInstance(%s): queue(%s): %dus checkCache, %dus transform, %dus"
-                          + " validate, %dus upload, %dus queue, %dus elapsed",
-                      getName(),
-                      queueOperation.getName(),
-                      checkCacheUSecs,
-                      Durations.toMicros(profiledQueuedMetadata.getTransformedIn()),
-                      Durations.toMicros(profiledQueuedMetadata.getValidatedIn()),
-                      Durations.toMicros(profiledQueuedMetadata.getUploadedIn()),
-                      queueUSecs,
-                      elapsedUSecs));
-              queueFuture.set(null);
-            } catch (IOException e) {
-              onFailure(e.getCause() == null ? e : e.getCause());
-            } catch (InterruptedException e) {
-              // ignore
-            }
-          }
+      log.log(
+          Level.FINER,
+          format(
+              "ServerInstance(%s): queue(%s): fetching action %s",
+              getName(), operation.getName(), actionDigest.getHash()));
+      Action action = fetchQueuedAction(operation, metadata, actionDigest, requestMetadata);
+      phaseStart = observeTransformPhase("action", phaseStart);
 
-          @Override
-          public void onFailure(Throwable t) {
-            poller.pause();
-            com.google.rpc.Status status = StatusProto.fromThrowable(t);
-            if (status == null) {
-              log.log(Level.SEVERE, "no rpc status from exception for " + operation.getName(), t);
-              status = asExecutionStatus(t);
-            } else if (com.google.rpc.Code.forNumber(status.getCode())
-                == com.google.rpc.Code.DEADLINE_EXCEEDED) {
-              log.log(
-                  Level.WARNING,
-                  "an rpc status was thrown with DEADLINE_EXCEEDED for "
-                      + operation.getName()
-                      + ", discarding it",
-                  t);
-              status =
-                  com.google.rpc.Status.newBuilder()
-                      .setCode(com.google.rpc.Code.UNAVAILABLE.getNumber())
-                      .setMessage("SUPPRESSED DEADLINE_EXCEEDED: " + t.getMessage())
-                      .build();
-            }
-            logFailedStatus(actionDigest, status);
-            errorOperationFuture(operation, requestMetadata, status, queueFuture);
-          }
-        },
-        operationTransformService);
-    return queueFuture;
+      Stopwatch transformStopwatch = Stopwatch.createStarted();
+      DigestFunction.Value digestFunction = actionDigest.getDigestFunction();
+      // The command fetch runs while the input tree is walked.
+      ListenableFuture<Command> commandFuture =
+          expectCommand(
+              DigestUtil.fromDigest(action.getCommandDigest(), digestFunction), requestMetadata);
+      Tree tree =
+          fetchInputTree(
+              operation.getName(),
+              DigestUtil.fromDigest(action.getInputRootDigest(), digestFunction),
+              requestMetadata);
+      QueuedOperation.Builder queuedOperationBuilder = QueuedOperation.newBuilder();
+      Command command = await(commandFuture);
+      if (command != null) {
+        queuedOperationBuilder.setCommand(command);
+      }
+      QueuedOperation queuedOperation =
+          queuedOperationBuilder.setTree(tree).setAction(action).build();
+      phaseStart = observeTransformPhase("tree", phaseStart);
+
+      // Serialize once: the digest and the upload must cover the same bytes, and this message
+      // carries the whole input tree.
+      ByteString queuedOperationBlob = queuedOperation.toByteString();
+      DigestUtil digestUtil = new DigestUtil(HashFunction.get(digestFunction));
+      build.buildfarm.v1test.Digest queuedOperationDigest = digestUtil.compute(queuedOperationBlob);
+      QueuedOperationMetadata queuedOperationMetadata =
+          buildQueuedOperationMetadata(action, metadata, requestMetadata, queuedOperationDigest);
+      long transformUSecs = transformStopwatch.elapsed(MICROSECONDS);
+      phaseStart = observeTransformPhase("serialize", phaseStart);
+
+      log.log(
+          Level.FINER,
+          format(
+              "ServerInstance(%s): queue(%s): queuedOperation %s transformed, validating",
+              getName(), operation.getName(), DigestUtil.toString(queuedOperationDigest)));
+      long startValidateUSecs = stopwatch.elapsed(MICROSECONDS);
+      /* throws StatusException */
+      validateQueuedOperation(actionDigest, queuedOperation);
+      long validateUSecs = stopwatch.elapsed(MICROSECONDS) - startValidateUSecs;
+      phaseStart = observeTransformPhase("validate", phaseStart);
+
+      log.log(
+          Level.FINER,
+          format(
+              "ServerInstance(%s): queue(%s): queuedOperation %s validated, uploading",
+              getName(), operation.getName(), DigestUtil.toString(queuedOperationDigest)));
+      long startUploadUSecs = stopwatch.elapsed(MICROSECONDS);
+      await(
+          retryWriteBlobFuture(
+              queuedOperationDigest, queuedOperationBlob, requestMetadata, timeout, 5));
+      long uploadUSecs = stopwatch.elapsed(MICROSECONDS) - startUploadUSecs;
+      phaseStart = observeTransformPhase("upload", phaseStart);
+
+      Operation queueOperation =
+          operation.toBuilder().setMetadata(Any.pack(queuedOperationMetadata)).build();
+      QueueEntry queueEntry =
+          QueueEntry.newBuilder()
+              .setExecuteEntry(executeEntry)
+              .setQueuedOperationDigest(queuedOperationDigest)
+              .setPlatform(queuedOperationPlatform(queuedOperation))
+              .build();
+      ensureCanQueue(stopwatch);
+      long startQueueUSecs = stopwatch.elapsed(MICROSECONDS);
+      poller.pause();
+      backplane.queue(queueEntry, queueOperation);
+      observeTransformPhase("queue", phaseStart);
+      long elapsedUSecs = stopwatch.elapsed(MICROSECONDS);
+      log.log(
+          Level.FINER,
+          format(
+              "ServerInstance(%s): queue(%s): %dus checkCache, %dus transform, %dus validate, %dus"
+                  + " upload, %dus queue, %dus elapsed",
+              getName(),
+              queueOperation.getName(),
+              checkCacheUSecs,
+              transformUSecs,
+              validateUSecs,
+              uploadUSecs,
+              elapsedUSecs - startQueueUSecs,
+              elapsedUSecs));
+      queueFuture.set(null);
+    } catch (InterruptedException e) {
+      // Shutdown: leave the operation alone, as the async transform did, but return the token.
+      Thread.currentThread().interrupt();
+      poller.pause();
+      queueFuture.setException(e);
+    } catch (IOException e) {
+      // Backplane failures carry the underlying cause.
+      failQueue(
+          operation,
+          actionDigest,
+          requestMetadata,
+          poller,
+          e.getCause() == null ? e : e.getCause(),
+          queueFuture);
+    } catch (Exception e) {
+      failQueue(operation, actionDigest, requestMetadata, poller, e, queueFuture);
+    }
   }
 
+  /**
+   * Fetches the operation's Action, publishing it on the operation when it is not cacheable. A
+   * missing action fails with a FAILED_PRECONDITION naming the missing blob, and other status
+   * failures are rethrown as runtime exceptions.
+   */
+  private Action fetchQueuedAction(
+      Operation operation,
+      ExecuteOperationMetadata metadata,
+      build.buildfarm.v1test.Digest actionDigest,
+      RequestMetadata requestMetadata)
+      throws Exception {
+    try {
+      Action action = await(expectAction(actionDigest, requestMetadata));
+      if (action == null) {
+        throw Status.NOT_FOUND.asException();
+      }
+      if (action.getDoNotCache()) {
+        // invalidate our action cache result as well as watcher owner
+        actionCache.invalidate(DigestUtil.asActionKey(actionDigest));
+        QueuedOperationMetadata actionMetadata =
+            QueuedOperationMetadata.newBuilder()
+                .setExecuteOperationMetadata(metadata)
+                .setAction(action)
+                .setRequestMetadata(requestMetadata)
+                .build();
+        backplane.putOperation(
+            operation.toBuilder().setMetadata(Any.pack(actionMetadata)).build(),
+            metadata.getStage());
+      }
+      return action;
+    } catch (StatusException e) {
+      Status st = Status.fromThrowable(e);
+      if (st.getCode() == Code.NOT_FOUND) {
+        PreconditionFailure.Builder preconditionFailure = PreconditionFailure.newBuilder();
+        preconditionFailure
+            .addViolationsBuilder()
+            .setType(VIOLATION_TYPE_MISSING)
+            .setSubject("blobs/" + DigestUtil.toString(actionDigest))
+            .setDescription(MISSING_ACTION);
+        checkPreconditionFailure(actionDigest, preconditionFailure.build());
+      }
+      throw st.asRuntimeException();
+    }
+  }
+
+  /**
+   * Fetches an input tree breadth first. Directories already in the directory cache are read on the
+   * calling thread: nearly all of a large tree is usually cached, and a thread per cached directory
+   * costs more in scheduling than the lookup itself. The rest of each level is fetched
+   * concurrently, up to operationTransformTreeFetchParallelism at a time, each on its own virtual
+   * thread holding one of operationTransformMaxConcurrentDirectoryFetches permits shared by all
+   * transforms on this server, so a tree costs about one round trip per level rather than one per
+   * directory. Missing directories are left out of the tree, for validation to report.
+   */
+  private Tree fetchInputTree(
+      String reason, build.buildfarm.v1test.Digest inputRoot, RequestMetadata requestMetadata)
+      throws Exception {
+    DigestFunction.Value digestFunction = inputRoot.getDigestFunction();
+    int parallelism = Math.max(1, configs.getServer().getOperationTransformTreeFetchParallelism());
+    Context ctx = Context.current();
+    Tree.Builder tree = Tree.newBuilder().setRootDigest(inputRoot);
+    Digest rootDigest = DigestUtil.toDigest(inputRoot);
+    Set<Digest> seen = new HashSet<>();
+    seen.add(rootDigest);
+    List<Digest> level = ImmutableList.of(rootDigest);
+    int directories = 0;
+    while (!level.isEmpty()) {
+      List<Digest> nextLevel = new ArrayList<>();
+      List<Digest> misses = new ArrayList<>();
+      for (Digest digest : level) {
+        build.buildfarm.v1test.Digest directoryDigest =
+            DigestUtil.fromDigest(digest, digestFunction);
+        Future<Directory> cached = cachedDirectory(directoryDigest);
+        if (cached == null) {
+          misses.add(digest);
+        } else {
+          // Done, or being fetched for another transform: wait here without a thread of our own.
+          directories += addTreeDirectory(tree, digest, await(cached), seen, nextLevel);
+        }
+      }
+      for (List<Digest> batch : Lists.partition(misses, parallelism)) {
+        List<ListenableFuture<Directory>> fetches = new ArrayList<>(batch.size());
+        for (Digest digest : batch) {
+          build.buildfarm.v1test.Digest directoryDigest =
+              DigestUtil.fromDigest(digest, digestFunction);
+          // Each fetch gets its own thread: the blob location lookup in expectDirectory blocks.
+          fetches.add(
+              transformExecutor.submit(
+                  ctx.wrap(() -> fetchDirectory(reason, directoryDigest, requestMetadata))));
+        }
+        for (int i = 0; i < batch.size(); i++) {
+          directories +=
+              addTreeDirectory(tree, batch.get(i), await(fetches.get(i)), seen, nextLevel);
+        }
+      }
+      level = nextLevel;
+    }
+    operationTransformTreeDirectories.observe(directories);
+    return tree.build();
+  }
+
+  /**
+   * The directory if the directory cache has it or is already fetching it, as expectDirectory would
+   * return it, or null when it would have to be fetched.
+   */
+  private @Nullable Future<Directory> cachedDirectory(build.buildfarm.v1test.Digest digest) {
+    if (digest.getSize() == 0) {
+      return immediateFuture(Directory.getDefaultInstance());
+    }
+    CompletableFuture<Directory> cached = directoryCache.getIfPresent(digest);
+    if (cached != null) {
+      directoryCacheLookups.labels("hit").inc();
+    }
+    return cached;
+  }
+
+  /**
+   * Adds a fetched directory to the tree and its unseen subdirectories to the next level. Returns
+   * the number of directories added: 0 for a missing (null) directory, otherwise 1.
+   */
+  private static int addTreeDirectory(
+      Tree.Builder tree,
+      Digest digest,
+      @Nullable Directory directory,
+      Set<Digest> seen,
+      List<Digest> nextLevel) {
+    if (directory == null) {
+      return 0;
+    }
+    tree.putDirectories(digest.getHash(), directory);
+    for (DirectoryNode childNode : directory.getDirectoriesList()) {
+      Digest child = childNode.getDigest();
+      if (seen.add(child)) {
+        nextLevel.add(child);
+      }
+    }
+    return 1;
+  }
+
+  /** Fetches one input tree directory while holding a server-wide directory fetch permit. */
+  private Directory fetchDirectory(
+      String reason, build.buildfarm.v1test.Digest directoryDigest, RequestMetadata requestMetadata)
+      throws Exception {
+    directoryFetchSemaphore.acquire();
+    try {
+      return await(expectDirectory(reason, directoryDigest, requestMetadata));
+    } finally {
+      directoryFetchSemaphore.release();
+    }
+  }
+
+  private void failQueue(
+      Operation operation,
+      build.buildfarm.v1test.Digest actionDigest,
+      RequestMetadata requestMetadata,
+      Poller poller,
+      Throwable t,
+      SettableFuture<Void> queueFuture) {
+    poller.pause();
+    com.google.rpc.Status status = StatusProto.fromThrowable(t);
+    if (status == null) {
+      log.log(Level.SEVERE, "no rpc status from exception for " + operation.getName(), t);
+      status = asExecutionStatus(t);
+    } else if (com.google.rpc.Code.forNumber(status.getCode())
+        == com.google.rpc.Code.DEADLINE_EXCEEDED) {
+      log.log(
+          Level.WARNING,
+          "an rpc status was thrown with DEADLINE_EXCEEDED for "
+              + operation.getName()
+              + ", discarding it",
+          t);
+      status =
+          com.google.rpc.Status.newBuilder()
+              .setCode(com.google.rpc.Code.UNAVAILABLE.getNumber())
+              .setMessage("SUPPRESSED DEADLINE_EXCEEDED: " + t.getMessage())
+              .build();
+    }
+    logFailedStatus(actionDigest, status);
+    errorOperationFuture(operation, requestMetadata, status, queueFuture);
+  }
+
+  private static long observeTransformPhase(String phase, long startNanos) {
+    long now = System.nanoTime();
+    operationTransformPhaseSeconds.labels(phase).observe((now - startNanos) / 1e9);
+    return now;
+  }
+
+  /** Waits for a future, rethrowing its failure's cause rather than an ExecutionException. */
+  private static <T> T await(Future<T> future) throws Exception {
+    try {
+      return future.get();
+    } catch (ExecutionException e) {
+      Throwable cause = e.getCause();
+      if (cause instanceof Exception exception) {
+        throw exception;
+      }
+      if (cause instanceof Error error) {
+        throw error;
+      }
+      throw e;
+    }
+  }
+
+  @VisibleForTesting
   @Override
   public BackplaneStatus backplaneStatus() {
     try {

@@ -61,6 +61,7 @@ import build.bazel.remote.execution.v2.ExecutionPolicy;
 import build.bazel.remote.execution.v2.OutputFile;
 import build.bazel.remote.execution.v2.RequestMetadata;
 import build.bazel.remote.execution.v2.ResultsCachePolicy;
+import build.bazel.remote.execution.v2.SymlinkNode;
 import build.bazel.remote.execution.v2.ToolDetails;
 import build.buildfarm.ac.ActionCache;
 import build.buildfarm.backplane.Backplane;
@@ -650,6 +651,99 @@ public class ServerInstanceTest {
             .build();
     assertResponse(executeResponse);
     verify(poller, atLeastOnce()).pause();
+  }
+
+  @SuppressWarnings("unchecked")
+  @Test
+  public void queueFetchesEachInputTreeDirectoryOnce() throws Exception {
+    // The input root holds a and b, which both hold c: c is fetched once, though reached twice.
+    build.buildfarm.v1test.Digest cDigest =
+        provideDirectory(
+            Directory.newBuilder()
+                .addSymlinks(SymlinkNode.newBuilder().setName("link").setTarget("target"))
+                .build());
+    build.buildfarm.v1test.Digest aDigest =
+        provideDirectory(
+            Directory.newBuilder()
+                .addDirectories(
+                    DirectoryNode.newBuilder().setName("c").setDigest(DigestUtil.toDigest(cDigest)))
+                .build());
+    build.buildfarm.v1test.Digest bDigest =
+        provideDirectory(
+            Directory.newBuilder()
+                .addDirectories(
+                    DirectoryNode.newBuilder().setName("c").setDigest(DigestUtil.toDigest(cDigest)))
+                .build());
+    build.buildfarm.v1test.Digest inputRootDigest =
+        provideDirectory(
+            Directory.newBuilder()
+                .addDirectories(
+                    DirectoryNode.newBuilder().setName("a").setDigest(DigestUtil.toDigest(aDigest)))
+                .addDirectories(
+                    DirectoryNode.newBuilder().setName("b").setDigest(DigestUtil.toDigest(bDigest)))
+                .build());
+    Action action = createAction(true, true, inputRootDigest, SIMPLE_COMMAND);
+    build.buildfarm.v1test.Digest actionDigest = DIGEST_UTIL.compute(action);
+
+    when(mockWorkerInstance.findMissingBlobs(
+            any(Iterable.class), eq(actionDigest.getDigestFunction()), any(RequestMetadata.class)))
+        .thenReturn(immediateFuture(ImmutableList.of()));
+    doAnswer(answer((digest, uuid) -> new NullWrite()))
+        .when(mockWorkerInstance)
+        .getBlobWrite(
+            any(Compressor.Value.class),
+            any(build.buildfarm.v1test.Digest.class),
+            any(UUID.class),
+            any(RequestMetadata.class));
+    when(mockBackplane.propertiesEligibleForQueue(anyList())).thenReturn(true);
+    when(mockBackplane.canQueue()).thenReturn(true);
+
+    ExecuteEntry executeEntry =
+        ExecuteEntry.newBuilder()
+            .setOperationName("shared-subdirectory-operation")
+            .setActionDigest(actionDigest)
+            .setSkipCacheLookup(true)
+            .build();
+    Poller poller = mock(Poller.class);
+    instance.queue(executeEntry, poller, DEFAULT_TIMEOUT).get(QUEUE_TEST_TIMEOUT_SECONDS, SECONDS);
+
+    verify(mockBackplane, times(1)).queue(any(QueueEntry.class), any(Operation.class));
+    verify(poller, atLeastOnce()).pause();
+    for (build.buildfarm.v1test.Digest digest :
+        ImmutableList.of(inputRootDigest, aDigest, bDigest, cDigest)) {
+      verifyFetchedOnce(digest);
+    }
+
+    // Another operation with the same input tree reads every directory from the cache.
+    ExecuteEntry sameTreeEntry =
+        executeEntry.toBuilder().setOperationName("same-input-tree-operation").build();
+    instance
+        .queue(sameTreeEntry, mock(Poller.class), DEFAULT_TIMEOUT)
+        .get(QUEUE_TEST_TIMEOUT_SECONDS, SECONDS);
+
+    verify(mockBackplane, times(2)).queue(any(QueueEntry.class), any(Operation.class));
+    for (build.buildfarm.v1test.Digest digest :
+        ImmutableList.of(inputRootDigest, aDigest, bDigest, cDigest)) {
+      verifyFetchedOnce(digest);
+    }
+  }
+
+  private build.buildfarm.v1test.Digest provideDirectory(Directory directory) {
+    ByteString content = directory.toByteString();
+    build.buildfarm.v1test.Digest digest = DIGEST_UTIL.compute(content);
+    provideBlob(digest, content);
+    return digest;
+  }
+
+  private void verifyFetchedOnce(build.buildfarm.v1test.Digest digest) {
+    verify(mockWorkerInstance, times(1))
+        .getBlob(
+            eq(Compressor.Value.IDENTITY),
+            eq(digest),
+            eq(0L),
+            eq(digest.getSize()),
+            any(ServerCallStreamObserver.class),
+            any(RequestMetadata.class));
   }
 
   @Test
