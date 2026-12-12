@@ -838,7 +838,16 @@ public class ServerInstance extends NodeInstance {
     if (digest.getSize() == -1) {
       // A lookup that omits the digest has not resolved its size.
       Digest responseDigest = Iterables.getOnlyElement(missingOrPopulated, null);
-      if (responseDigest == null || responseDigest.getSizeBytes() == -1) {
+      if (responseDigest == null) {
+        log.log(
+            Level.WARNING,
+            format(
+                "containsBlob(%s): findMissingBlobs returned empty for unknown-size lookup; "
+                    + "treating as cache miss",
+                DigestUtil.toString(digest)));
+        return false;
+      }
+      if (responseDigest.getSizeBytes() == -1) {
         return false;
       }
       result.mergeFrom(responseDigest);

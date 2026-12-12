@@ -123,6 +123,10 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.function.Function;
+import java.util.logging.Handler;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 import java.util.stream.Collectors;
 import java.util.stream.StreamSupport;
 import org.junit.After;
@@ -1297,8 +1301,29 @@ public class ServerInstanceTest {
                     .build()),
             any(RequestMetadata.class));
     StreamObserver<FetchBlobResponse> response = mock(StreamObserver.class);
+    Logger serverLogger = Logger.getLogger(ServerInstance.class.getName());
+    List<LogRecord> warnings = new ArrayList<>();
+    Handler logHandler =
+        new Handler() {
+          @Override
+          public void publish(LogRecord record) {
+            if (record.getLevel().equals(Level.WARNING)) {
+              warnings.add(record);
+            }
+          }
 
-    new FetchService(fetchInstance).fetchBlob(request, response);
+          @Override
+          public void flush() {}
+
+          @Override
+          public void close() {}
+        };
+    serverLogger.addHandler(logHandler);
+    try {
+      new FetchService(fetchInstance).fetchBlob(request, response);
+    } finally {
+      serverLogger.removeHandler(logHandler);
+    }
 
     verify(response)
         .onNext(
@@ -1308,6 +1333,12 @@ public class ServerInstanceTest {
                 .build());
     verify(response).onCompleted();
     verify(response, never()).onError(any());
+    assertThat(warnings.stream().map(LogRecord::getMessage).collect(Collectors.toList()))
+        .contains(
+            "containsBlob("
+                + DigestUtil.toString(checksumDigest)
+                + "): findMissingBlobs returned empty for unknown-size lookup; "
+                + "treating as cache miss");
   }
 
   @Test
