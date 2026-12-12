@@ -20,7 +20,6 @@ import static com.google.protobuf.util.Durations.compare;
 import static com.google.protobuf.util.Durations.fromSeconds;
 import static java.lang.String.format;
 import static java.util.concurrent.TimeUnit.DAYS;
-import static java.util.concurrent.TimeUnit.MICROSECONDS;
 
 import build.bazel.remote.execution.v2.Action;
 import build.bazel.remote.execution.v2.ActionResult;
@@ -44,7 +43,6 @@ import build.buildfarm.worker.persistent.WorkFilesContext;
 import build.buildfarm.worker.resources.ResourceLimits;
 import com.github.dockerjava.api.DockerClient;
 import com.github.dockerjava.core.DockerClientBuilder;
-import com.google.common.base.Stopwatch;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
@@ -158,7 +156,7 @@ public class Executor {
     return operationUpdateSuccess;
   }
 
-  private long runInterruptible(Stopwatch stopwatch, ResourceLimits limits)
+  private long runInterruptible(long startedAtNanos, ResourceLimits limits)
       throws InterruptedException {
     Timestamp executionStartTimestamp = Timestamps.now();
 
@@ -210,7 +208,7 @@ public class Executor {
 
     polling = true;
     try {
-      return executePolled(limits, policies, timeout, stopwatch);
+      return executePolled(limits, policies, timeout, startedAtNanos);
     } finally {
       if (polling) {
         executionContext.poller.pause();
@@ -328,7 +326,7 @@ public class Executor {
       ResourceLimits limits,
       Iterable<ExecutionPolicy> policies,
       Duration timeout,
-      Stopwatch stopwatch)
+      long startedAtNanos)
       throws InterruptedException {
     /* execute command */
     String executionName = executionContext.operation.getName();
@@ -437,7 +435,7 @@ public class Executor {
         Deadline.after(10, DAYS),
         pollerExecutor);
 
-    long executeUSecs = stopwatch.elapsed(MICROSECONDS);
+    long executeUSecs = elapsedMicros(startedAtNanos);
 
     executionContext
         .metadata
@@ -474,57 +472,71 @@ public class Executor {
       }
     }
     polling = false;
-    return stopwatch.elapsed(MICROSECONDS) - executeUSecs;
+    return elapsedMicros(startedAtNanos) - executeUSecs;
   }
 
   public void run(ResourceLimits limits) {
     shareLimit = limits.cpu.claimed * ExecuteActionStage.SHARES_PER_SLOT;
     long stallUSecs = 0;
-    Stopwatch stopwatch = Stopwatch.createStarted();
+    long startedAtNanos = System.nanoTime();
     String executionName = executionContext.operation.getName();
-    try {
-      stallUSecs = runInterruptible(stopwatch, limits);
-    } catch (InterruptedException e) {
-      /* we can be interrupted when the poller fails */
+    io.opentelemetry.api.trace.Span span =
+        PipelineSpan.start("buildfarm.pipeline.execute", executionContext);
+    try (io.opentelemetry.context.Scope ignored = span.makeCurrent()) {
       try {
-        putError();
-      } catch (InterruptedException errorEx) {
-        log.log(Level.SEVERE, format("interrupted while erroring %s", executionName), errorEx);
-      } finally {
-        Thread.currentThread().interrupt();
-      }
-    } catch (Exception e) {
-      // clear interrupt flag for error put
-      boolean wasInterrupted = Thread.interrupted();
-      log.log(Level.SEVERE, format("errored during execution of %s", executionName), e);
-      try {
-        putError();
-      } catch (InterruptedException errorEx) {
-        log.log(
-            Level.SEVERE,
-            format("interrupted while erroring %s after error", executionName),
-            errorEx);
-      } catch (Exception errorEx) {
-        log.log(
-            Level.SEVERE, format("errored while erroring %s after error", executionName), errorEx);
-      }
-      if (wasInterrupted) {
-        Thread.currentThread().interrupt();
-      }
-      throw e;
-    } finally {
-      boolean wasInterrupted = Thread.interrupted();
-      try {
-        // Now that the execution has finished we can return any of the claims against local
-        // resources.
-        executionContext.claim.release(EXECUTE_ACTION_STAGE);
-        owner.releaseExecutor(executionName, stopwatch.elapsed(MICROSECONDS), stallUSecs, exitCode);
-      } finally {
+        stallUSecs = runInterruptible(startedAtNanos, limits);
+      } catch (InterruptedException e) {
+        /* we can be interrupted when the poller fails */
+        try {
+          putError();
+        } catch (InterruptedException errorEx) {
+          log.log(Level.SEVERE, format("interrupted while erroring %s", executionName), errorEx);
+        } finally {
+          Thread.currentThread().interrupt();
+        }
+      } catch (Exception e) {
+        span.setStatus(io.opentelemetry.api.trace.StatusCode.ERROR, e.getClass().getSimpleName());
+        span.recordException(e);
+        // clear interrupt flag for error put
+        boolean wasInterrupted = Thread.interrupted();
+        log.log(Level.SEVERE, format("errored during execution of %s", executionName), e);
+        try {
+          putError();
+        } catch (InterruptedException errorEx) {
+          log.log(
+              Level.SEVERE,
+              format("interrupted while erroring %s after error", executionName),
+              errorEx);
+        } catch (Exception errorEx) {
+          log.log(
+              Level.SEVERE,
+              format("errored while erroring %s after error", executionName),
+              errorEx);
+        }
         if (wasInterrupted) {
           Thread.currentThread().interrupt();
         }
+        throw e;
+      } finally {
+        boolean wasInterrupted = Thread.interrupted();
+        try {
+          // Now that the execution has finished we can return any of the claims against local
+          // resources.
+          executionContext.claim.release(EXECUTE_ACTION_STAGE);
+          owner.releaseExecutor(executionName, elapsedMicros(startedAtNanos), stallUSecs, exitCode);
+        } finally {
+          if (wasInterrupted) {
+            Thread.currentThread().interrupt();
+          }
+        }
       }
+    } finally {
+      span.end();
     }
+  }
+
+  private static long elapsedMicros(long startedAtNanos) {
+    return (System.nanoTime() - startedAtNanos) / 1_000;
   }
 
   /**

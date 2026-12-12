@@ -25,6 +25,7 @@ import build.buildfarm.v1test.Tree;
 import build.buildfarm.v1test.WorkerExecutedMetadata;
 import com.google.common.collect.ImmutableMap;
 import com.google.longrunning.Operation;
+import io.opentelemetry.api.trace.SpanContext;
 import java.nio.file.Path;
 import java.util.Map;
 
@@ -42,6 +43,7 @@ public final class ExecutionContext {
   final WorkerExecutedMetadata.Builder workerExecutedMetadata;
   final boolean marketExecution;
   final Map<String, String> executionPolicyInterpolations;
+  final SpanContext pipelineSpanContext;
 
   private ExecutionContext(
       ExecuteResponse.Builder executeResponse,
@@ -56,7 +58,8 @@ public final class ExecutionContext {
       Claim claim,
       WorkerExecutedMetadata.Builder workerExecutedMetadata,
       boolean marketExecution,
-      Map<String, String> executionPolicyInterpolations) {
+      Map<String, String> executionPolicyInterpolations,
+      SpanContext pipelineSpanContext) {
     this.executeResponse = executeResponse;
     this.operation = operation;
     this.metadata = metadata;
@@ -70,6 +73,7 @@ public final class ExecutionContext {
     this.workerExecutedMetadata = workerExecutedMetadata;
     this.marketExecution = marketExecution;
     this.executionPolicyInterpolations = executionPolicyInterpolations;
+    this.pipelineSpanContext = pipelineSpanContext;
   }
 
   public static final class Builder {
@@ -86,6 +90,7 @@ public final class ExecutionContext {
     private WorkerExecutedMetadata.Builder workerExecutedMetadata;
     private boolean marketExecution;
     private Map<String, String> executionPolicyInterpolations;
+    private SpanContext pipelineSpanContext;
 
     private Builder(
         ExecuteResponse.Builder executeResponse,
@@ -100,7 +105,8 @@ public final class ExecutionContext {
         Claim claim,
         WorkerExecutedMetadata.Builder workerExecutedMetadata,
         boolean marketExecution,
-        Map<String, String> executionPolicyInterpolations) {
+        Map<String, String> executionPolicyInterpolations,
+        SpanContext pipelineSpanContext) {
       this.executeResponse = executeResponse;
       this.operation = operation;
       this.metadata = metadata;
@@ -114,6 +120,7 @@ public final class ExecutionContext {
       this.workerExecutedMetadata = workerExecutedMetadata;
       this.marketExecution = marketExecution;
       this.executionPolicyInterpolations = executionPolicyInterpolations;
+      this.pipelineSpanContext = pipelineSpanContext;
     }
 
     public Builder setOperation(Operation operation) {
@@ -172,6 +179,11 @@ public final class ExecutionContext {
       return this;
     }
 
+    public Builder setPipelineSpanContext(SpanContext pipelineSpanContext) {
+      this.pipelineSpanContext = pipelineSpanContext;
+      return this;
+    }
+
     public ExecutionContext build() {
       return new ExecutionContext(
           executeResponse,
@@ -186,7 +198,8 @@ public final class ExecutionContext {
           claim,
           workerExecutedMetadata,
           marketExecution,
-          executionPolicyInterpolations);
+          executionPolicyInterpolations,
+          pipelineSpanContext);
     }
   }
 
@@ -204,7 +217,8 @@ public final class ExecutionContext {
         /* claim= */ null,
         /* workerExecutedMetadata= */ WorkerExecutedMetadata.newBuilder(),
         /* marketExecution= */ false,
-        /* executionPolicyInterpolations= */ ImmutableMap.of());
+        /* executionPolicyInterpolations= */ ImmutableMap.of(),
+        /* pipelineSpanContext= */ SpanContext.getInvalid());
   }
 
   public Builder toBuilder() {
@@ -221,6 +235,7 @@ public final class ExecutionContext {
         claim,
         workerExecutedMetadata,
         marketExecution,
-        executionPolicyInterpolations);
+        executionPolicyInterpolations,
+        pipelineSpanContext);
   }
 }

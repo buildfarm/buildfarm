@@ -122,7 +122,7 @@ public class InputFetcherTest {
     InputFetchStage owner = new InputFetchStage(workerContext, /* output= */ null, error);
     Executor executor = mock(Executor.class);
     InputFetcher inputFetcher = new InputFetcher(workerContext, executionContext, owner, executor);
-    inputFetcher.fetchPolled(/* stopwatch= */ null);
+    inputFetcher.fetchPolled(System.nanoTime());
     Operation failedOperation = checkNotNull(failedOperationRef.get());
     verify(error, times(1)).put(any(ExecutionContext.class));
     ExecuteResponse executeResponse = failedOperation.getResponse().unpack(ExecuteResponse.class);
