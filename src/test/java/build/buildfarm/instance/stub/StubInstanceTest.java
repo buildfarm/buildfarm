@@ -44,6 +44,9 @@ import build.buildfarm.common.Write;
 import build.buildfarm.instance.Instance;
 import build.buildfarm.instance.stub.StubInstance.ReadBlobInterchange;
 import build.buildfarm.v1test.Digest;
+import build.buildfarm.v1test.WorkerControlGrpc.WorkerControlImplBase;
+import build.buildfarm.v1test.WorkerPipelineChangeRequest;
+import build.buildfarm.v1test.WorkerPipelineChangeResponse;
 import com.google.bytestream.ByteStreamGrpc.ByteStreamImplBase;
 import com.google.bytestream.ByteStreamProto.QueryWriteStatusRequest;
 import com.google.bytestream.ByteStreamProto.QueryWriteStatusResponse;
@@ -53,6 +56,7 @@ import com.google.bytestream.ByteStreamProto.WriteRequest;
 import com.google.bytestream.ByteStreamProto.WriteResponse;
 import com.google.common.collect.ImmutableList;
 import com.google.common.io.ByteStreams;
+import com.google.common.util.concurrent.ListenableFuture;
 import com.google.protobuf.ByteString;
 import io.grpc.Server;
 import io.grpc.Status;
@@ -105,6 +109,34 @@ public class StubInstanceTest {
   private StubInstance newStubInstance(String instanceName) {
     return new StubInstance(
         instanceName, InProcessChannelBuilder.forName(fakeServerName).directExecutor().build());
+  }
+
+  @Test(timeout = 5000)
+  public void pipelineChangeReturnsBeforeWorkerResponds() throws Exception {
+    AtomicReference<StreamObserver<WorkerPipelineChangeResponse>> workerObserver =
+        new AtomicReference<>();
+    serviceRegistry.addService(
+        new WorkerControlImplBase() {
+          @Override
+          public void pipelineChange(
+              WorkerPipelineChangeRequest request,
+              StreamObserver<WorkerPipelineChangeResponse> responseObserver) {
+            workerObserver.set(responseObserver);
+          }
+        });
+    StubInstance instance = newStubInstance("test");
+    try {
+      ListenableFuture<WorkerPipelineChangeResponse> result =
+          instance.pipelineChange("worker", ImmutableList.of());
+      assertThat(result.isDone()).isFalse();
+
+      WorkerPipelineChangeResponse response = WorkerPipelineChangeResponse.getDefaultInstance();
+      workerObserver.get().onNext(response);
+      workerObserver.get().onCompleted();
+      assertThat(result.get()).isEqualTo(response);
+    } finally {
+      instance.stop();
+    }
   }
 
   @Test
