@@ -113,7 +113,8 @@ public class RedisShardBackplane implements Backplane {
   private final Supplier<UnifiedJedis> jedisClusterFactory;
   private final Codec codec;
 
-  private @Nullable LeaderElection leaderElection = null;
+  private volatile @Nullable LeaderElection leaderElection = null;
+  private @Nullable String clientPublicName = null;
   private @Nullable InterruptingRunnable onUnsubscribe = null;
   private Thread subscriptionThread = null;
   private Thread failsafeOperationThread = null;
@@ -491,7 +492,7 @@ public class RedisShardBackplane implements Backplane {
       throws IOException {
     this.client = client;
     this.state = state;
-    this.leaderElection = new LeaderElection(clientPublicName);
+    this.clientPublicName = clientPublicName;
     if (subscribeToBackplane) {
       startSubscriptionThread(onWorkerRemoved);
     }
@@ -563,21 +564,51 @@ public class RedisShardBackplane implements Backplane {
     return client.isClosed();
   }
 
+  @VisibleForTesting
+  @Nullable LeaderElection getLeaderElection() {
+    return leaderElection;
+  }
+
+  private LeaderElection getOrCreateLeaderElection() throws IOException {
+    LeaderElection election = leaderElection;
+    if (election == null) {
+      synchronized (this) {
+        if (client == null || client.isClosed()) {
+          throw new IOException("backplane is stopped");
+        }
+        election = leaderElection;
+        if (election == null) {
+          election = new LeaderElection(clientPublicName);
+          leaderElection = election;
+        }
+      }
+    }
+    return election;
+  }
+
   @Override
   public boolean tryBecomeLeader(String electionKey) throws IOException {
-    return client.call(jedis -> leaderElection.tryBecomeLeader(jedis, electionKey));
+    return client.call(jedis -> getOrCreateLeaderElection().tryBecomeLeader(jedis, electionKey));
   }
 
   @Override
   public boolean isLeader(String electionKey) throws IOException {
-    return client.call(jedis -> leaderElection.isLeader(jedis, electionKey));
+    LeaderElection election = leaderElection;
+    if (election == null) {
+      return false;
+    }
+    return client.call(jedis -> election.isLeader(jedis, electionKey));
   }
 
   @Override
   public void resignLeadership(String electionKey) throws IOException {
+    LeaderElection election = leaderElection;
+    if (election == null) {
+      return;
+    }
     client.call(
         jedis -> {
-          leaderElection.resignLeadership(jedis, electionKey);
+          election.resignLeadership(jedis, electionKey);
           return null;
         });
   }

@@ -70,6 +70,7 @@ import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 import redis.clients.jedis.AbstractPipeline;
 import redis.clients.jedis.UnifiedJedis;
+import redis.clients.jedis.params.SetParams;
 
 @RunWith(JUnit4.class)
 public class RedisShardBackplaneTest {
@@ -501,5 +502,26 @@ public class RedisShardBackplaneTest {
             "",
             ShardCodec.DEFAULT_CODEC.worker().print(shardWorker));
     verify(jedis, times(1)).publish(anyString(), anyString());
+  }
+
+  @Test
+  public void leaderElectionIsLazilyInitialized() throws Exception {
+    UnifiedJedis jedis = mock(UnifiedJedis.class);
+    when(jedis.set(anyString(), anyString(), any(SetParams.class))).thenReturn("OK");
+    RedisShardBackplane backplane = createBackplane("lazy-leader-election-test");
+    backplane.start(
+        new RedisClient(jedis), new DistributedState(), "startTime/test:0000", name -> {});
+    try {
+      assertThat(backplane.getLeaderElection()).isNull();
+      assertThat(backplane.isLeader("dispatchedmonitor")).isFalse();
+      backplane.resignLeadership("dispatchedmonitor");
+      assertThat(backplane.getLeaderElection()).isNull();
+
+      assertThat(backplane.tryBecomeLeader("dispatchedmonitor")).isTrue();
+      assertThat(backplane.getLeaderElection()).isNotNull();
+    } finally {
+      backplane.stop();
+    }
+    assertThat(backplane.getLeaderElection()).isNull();
   }
 }
