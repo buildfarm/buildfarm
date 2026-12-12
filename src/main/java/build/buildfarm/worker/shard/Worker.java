@@ -17,22 +17,28 @@ package build.buildfarm.worker.shard;
 import static build.buildfarm.cas.ContentAddressableStorages.createGrpcCAS;
 import static build.buildfarm.common.Claim.Stage.REPORT_RESULT_STAGE;
 import static build.buildfarm.common.config.Backplane.BACKPLANE_TYPE.SHARD;
+import static build.buildfarm.common.grpc.Channels.createChannel;
 import static build.buildfarm.common.io.Utils.formatIOError;
 import static build.buildfarm.common.io.Utils.getUser;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
+import static com.google.common.util.concurrent.MoreExecutors.listeningDecorator;
 import static java.util.concurrent.Executors.newSingleThreadExecutor;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static java.util.logging.Level.INFO;
 import static java.util.logging.Level.SEVERE;
 
+import build.bazel.remote.execution.v2.ActionCacheGrpc;
+import build.bazel.remote.execution.v2.ActionCacheGrpc.ActionCacheFutureStub;
 import build.bazel.remote.execution.v2.ActionResult;
 import build.bazel.remote.execution.v2.Compressor;
 import build.bazel.remote.execution.v2.ExecuteResponse;
 import build.bazel.remote.execution.v2.ExecutedActionMetadata;
 import build.bazel.remote.execution.v2.RequestMetadata;
+import build.buildfarm.ac.ActionCache;
+import build.buildfarm.ac.ActionCache.NullActionCache;
 import build.buildfarm.backplane.Backplane;
 import build.buildfarm.cas.ContentAddressableStorage;
 import build.buildfarm.cas.ContentAddressableStorage.Blob;
@@ -50,22 +56,30 @@ import build.buildfarm.common.InputStreamFactory;
 import build.buildfarm.common.LoggingMain;
 import build.buildfarm.common.ZstdDecompressingOutputStream.FixedBufferPool;
 import build.buildfarm.common.ZstdDecompressingOutputStream.ZstdFixedBufferPool;
+import build.buildfarm.common.config.AC;
 import build.buildfarm.common.config.BuildfarmConfigs;
 import build.buildfarm.common.config.Cas;
 import build.buildfarm.common.config.GrpcMetrics;
 import build.buildfarm.common.function.InterruptingConsumer;
+import build.buildfarm.common.grpc.DeadlineStubSupplier;
 import build.buildfarm.common.grpc.Retrier;
 import build.buildfarm.common.grpc.Retrier.Backoff;
 import build.buildfarm.common.grpc.TracingMetadataUtils.ServerHeadersInterceptor;
 import build.buildfarm.common.services.ByteStreamService;
 import build.buildfarm.common.services.ContentAddressableStorageService;
+import build.buildfarm.fs.ac.FileSystemActionCache;
 import build.buildfarm.instance.Instance;
 import build.buildfarm.instance.stub.StubInstance;
 import build.buildfarm.metrics.prometheus.PrometheusPublisher;
+import build.buildfarm.server.services.ActionCacheService;
+import build.buildfarm.server.services.CapabilitiesService;
 import build.buildfarm.shard.RemoteInputStreamFactory;
 import build.buildfarm.shard.WorkerStubs;
+import build.buildfarm.shard.ac.ShardActionCache;
+import build.buildfarm.shard.ac.WorkerShardActionCache;
 import build.buildfarm.shard.backplane.RedisShardBackplane;
 import build.buildfarm.shard.codec.ShardCodec;
+import build.buildfarm.stub.ac.StubActionCache;
 import build.buildfarm.v1test.Digest;
 import build.buildfarm.v1test.PipelineChange;
 import build.buildfarm.v1test.QueuedOperationMetadata;
@@ -100,13 +114,16 @@ import com.google.common.collect.Maps;
 import com.google.common.util.concurrent.FutureCallback;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.common.util.concurrent.ListeningExecutorService;
 import com.google.longrunning.Operation;
 import com.google.protobuf.Any;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.Duration;
 import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.Timestamp;
+import com.google.protobuf.util.Durations;
 import com.google.protobuf.util.Timestamps;
+import io.grpc.Channel;
 import io.grpc.Server;
 import io.grpc.ServerBuilder;
 import io.grpc.Status;
@@ -139,6 +156,7 @@ import java.util.ArrayDeque;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executor;
@@ -147,6 +165,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.logging.Level;
+import java.util.stream.Collectors;
 import javax.naming.ConfigurationException;
 import lombok.extern.java.Log;
 import org.jspecify.annotations.Nullable;
@@ -209,6 +228,7 @@ public final class Worker extends LoggingMain {
   private Server server;
   private Path root;
   private ExecFileSystem execFileSystem;
+  private ActionCache actionCache;
   private Pipeline pipeline;
   private PipelineStage matchStage;
   private ShardWorkerContext context;
@@ -290,11 +310,14 @@ public final class Worker extends LoggingMain {
       ServerBuilder<?> serverBuilder,
       Instance instance,
       WorkerProfileService workerProfileService) {
-    serverBuilder.addService(healthStatusManager.getHealthService());
-    serverBuilder.addService(new ContentAddressableStorageService(instance));
-    serverBuilder.addService(new ByteStreamService(instance));
-    serverBuilder.addService(new WorkerControl(this));
-    serverBuilder.addService(ProtoReflectionServiceV1.newInstance());
+    serverBuilder
+        .addService(healthStatusManager.getHealthService())
+        .addService(new CapabilitiesService(instance))
+        .addService(new ContentAddressableStorageService(instance))
+        .addService(new ActionCacheService(instance, /* isWritable= */ true))
+        .addService(new ByteStreamService(instance))
+        .addService(new WorkerControl(this))
+        .addService(ProtoReflectionServiceV1.newInstance());
     if (configs.getWorker().isGrpcChannelz()) {
       serverBuilder.addServices(AdminInterface.getStandardServices());
     }
@@ -438,6 +461,73 @@ public final class Worker extends LoggingMain {
         throw e;
       }
     };
+  }
+
+  private static ActionCache createGrpcActionCache(AC ac) {
+    Channel channel = createChannel(ac.getTarget());
+    Duration timeout = Durations.fromSeconds(ac.getTimeout());
+    Supplier<ActionCacheFutureStub> stubSupplier = () -> ActionCacheGrpc.newFutureStub(channel);
+    return new StubActionCache(
+        new DeadlineStubSupplier<>(timeout, stubSupplier), ac.getInstanceName(), ac.isReadOnly());
+  }
+
+  private static ActionCache createFileSystemActionCache(
+      AC ac, ContentAddressableStorage storage, Path root, ActionCache delegate, Executor executor)
+      throws ConfigurationException, IOException {
+    return new FileSystemActionCache(
+        ac.getMaxEntries(),
+        ac.getValidPath(root),
+        storage,
+        new DigestUtil(HashFunction.get(ac.getDigestFunction())),
+        ac.getSaveIntervalSecs(),
+        delegate,
+        executor);
+  }
+
+  private static ActionCache createActionCache(
+      AC ac,
+      ActionCache delegate,
+      ContentAddressableStorage storage,
+      Backplane backplane,
+      Path root,
+      LoadingCache<String, ? extends Instance> workerStubs,
+      Random rand,
+      ListeningExecutorService service)
+      throws ConfigurationException, IOException {
+    switch (ac.getType()) {
+      default:
+        throw new IllegalArgumentException("Invalid ac type specified");
+      case BACKPLANE:
+        // is the "local cache" really just another AC configuration, with memory/caffiene, with a
+        // delegate to XXX?
+        return new ShardActionCache(ac.getMaxLocalCacheSize(), backplane, service);
+      case GRPC:
+        // this isn't quite true, we can definitely apply some delegation semantics
+        checkState(delegate == null, "grpc ac cannot delegate");
+        return createGrpcActionCache(ac);
+      case FILESYSTEM:
+        return createFileSystemActionCache(ac, storage, root, delegate, service);
+      case SHARD:
+        return new WorkerShardActionCache(
+            ac.getMaxLocalCacheSize(), backplane, workerStubs, rand, service);
+    }
+  }
+
+  private ActionCache createActionCaches(
+      ContentAddressableStorage storage,
+      ListeningExecutorService service,
+      List<AC> acs,
+      LoadingCache<String, ? extends Instance> workerStubs,
+      Random rand)
+      throws ConfigurationException, IOException {
+    ActionCache actionCache = null;
+    ActionCache delegate = new NullActionCache();
+    for (AC ac : Lists.reverse(acs)) {
+      actionCache =
+          createActionCache(ac, delegate, storage, backplane, root, workerStubs, rand, service);
+      delegate = actionCache;
+    }
+    return actionCache;
   }
 
   private CASFileCache createStorages(
@@ -994,11 +1084,12 @@ public final class Worker extends LoggingMain {
         };
 
     /** end tie up section */
+    Random rand = new Random();
     InputStreamFactory remoteInputStreamFactory =
         new RemoteInputStreamFactory(
             configs.getWorker().getPublicName(),
             backplane,
-            new Random(),
+            rand,
             workerStubs,
             (worker, t, context) -> {});
     if (configs.getWorker().isCompressedBlobTransfer()) {
@@ -1025,7 +1116,13 @@ public final class Worker extends LoggingMain {
             execOwners,
             workerEventObserver);
 
-    instance = new WorkerInstance(configs.getWorker().getPublicName(), backplane, storage);
+    List<AC> acs = configs.getWorker().getAcs();
+    actionCache =
+        createActionCaches(
+            storage, listeningDecorator(removeDirectoryService), acs, workerStubs, rand);
+
+    instance =
+        new WorkerInstance(configs.getWorker().getPublicName(), backplane, storage, actionCache);
 
     // Create the appropriate writer for the context
     CasWriter writer;
@@ -1116,10 +1213,15 @@ public final class Worker extends LoggingMain {
 
     removeWorker(configs.getWorker().getPublicName());
 
+    // ignore filename of specified fs ACs in clean
+    Set<String> permittedRootEntries =
+        acs.stream().map(AC::getFilename).collect(Collectors.toUnmodifiableSet());
+
     boolean skipLoad = configs.getWorker().getStorages().getFirst().isSkipLoad();
     ListenableFuture<Void> fileSystemStarted =
         execFileSystem.start(
             (digests) -> addBlobsLocation(digests, configs.getWorker().getPublicName()),
+            permittedRootEntries::contains,
             skipLoad,
             startWritable);
 
@@ -1252,6 +1354,9 @@ public final class Worker extends LoggingMain {
     healthCheckMetric.labels("stop").inc();
     executionSlotsTotal.set(0);
     inputFetchSlotsTotal.set(0);
+    if (actionCache != null) {
+      actionCache.stop();
+    }
     if (execFileSystem != null) {
       log.info("Stopping exec filesystem");
       try {

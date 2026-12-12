@@ -437,7 +437,7 @@ Unless specified, options are only relevant for FILESYSTEM type
 | Configuration                | Accepted and _Default_ Values | Description                                                                                                   |
 |------------------------------|-------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------|
 | type                         | _FILESYSTEM_, GRPC            | Type of CAS used                                                                                                                                   |
-| path                         | String, _cache_               | Local cache location relative to the 'root', or absolute                                                                                           |
+| path                         | String, _cache_               | Local cache location relative to the 'root', or absolute. Must be unique.                                                                          |
 | maxSizeBytes                 | Integer, _0_                  | Limit in bytes for contents of files retained from CAS in the cache. Mutually exclusive with maxSizePercent. A value of 0 means to use maxSizePercent instead. |
 | maxSizePercent               | Integer (1-100), _unset_      | Limit in percent of the _root_/_path_ underlying filesystem space for contents of files retained from CAS in the cache. Mutually exclusive with maxSizeBytes. If neither size is set, 90% is used. |
 | fileDirectoriesIndexInMemory | boolean, _false_              | Determines if the file directories bidirectional mapping should be stored in memory or in sqlite                                                  |
@@ -475,6 +475,59 @@ worker:
       ...
     - type: GRPC
       target: "cas.external.com:1234"
+```
+
+### Worker AC
+
+Unless specified, options are only relevant for FILESYSTEM type
+
+| Configuration                | Accepted and _Default_ Values | Description                                                                                                   |
+|------------------------------|-------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------|
+| type                         | _BACKPLANE_, FILESYSTEM, GRPC | Type of AC specified                                                                                                                               |
+| filename                     | String, _ac.txt_              | Local cache location relative to the 'root', or absolute. Must be unique.                                                                          |
+| maxEntries                   | Integer, _1000000_            | Limit in entry count for key mappings retained in the AC. Cache will evict once the threshold has been crossed using the Window TinyLFU algorithm  |
+| saveIntervalSecs             | Integer, _600_                | Interval in seconds between saves of the AC mapping from ActionKey to ActionResult Digest                                                          |
+| digestFunction               | _SHA256_, (all digest funcs)  | Digest function used to compute ActionResult keys from content. Internal only, not affected by ActionKey DigestFunction Type                       |
+| target                       | String, _null_                | For GRPC AC type, target for external AC endpoint                                                                                                  |
+| readOnly                     | boolean, _false_              | For GRPC AC type, whether to ignore write attempts                                                                                                 |
+| timeout                      | String, _null_                | For GRPC AC type, timeout in seconds for each endpoint call                                                                                        |
+| instanceName                 | String, _null_                | For GRPC AC type, instanceName used in get/update requests                                                                                         |
+| maxLocalCacheSize            | Integer, _1000000_            | For BACKPLANE AC type, maximum size of cache of memory-resident readthrough mapping of keys to ActionResult messages                               |
+
+Example:
+
+This definition will create a filesystem-based AC file cache at the path "<root>/ac.txt" on the worker that will store ActionResults in the Worker's storage chain, saving to disk every 10 minutes, and will expire keys after 1,000,000 mappings have been added in order to insert additional entries.
+
+```yaml
+worker:
+  acs:
+    - type: FILESYSTEM
+      filename: "ac.txt"
+      maxEntries: 1000000
+      saveIntervalSecs: 600
+```
+
+This definition elides FILESYSTEM configuration with '...' and will read-through a configured BACKPLANE AC, and will attempt to write through all puts into the BACKPLANE AC (i.e. all puts will be conveyed through to the backplane), with the backplane caching up to 1,000,000 entries.
+
+```
+worker:
+  storages:
+    - type: FILESYSTEM
+      ...
+    - type: BACKPLANE
+      maxLocalCacheSize: 1000000
+```
+
+This definition elides FILESYSTEM configuration with '...' and will read-through an external GRPC AC supporting the REAPI AC Service into its mapping. Because the GRPC endpoint is readOnly, it will ignore puts.
+
+```
+worker:
+  storages:
+    - type: FILESYSTEM
+      ...
+    - type: GRPC
+      target: "cas.external.com:1234"
+      readOnly: true
 ```
 
 ### Execution Policies
