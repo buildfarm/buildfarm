@@ -77,6 +77,8 @@ import com.google.protobuf.util.Timestamps;
 import com.google.rpc.Code;
 import com.google.rpc.Status;
 import io.grpc.Deadline;
+import io.opentelemetry.instrumentation.annotations.SpanAttribute;
+import io.opentelemetry.instrumentation.annotations.WithSpan;
 import java.io.IOException;
 import java.time.Instant;
 import java.util.AbstractMap;
@@ -597,14 +599,17 @@ public class RedisShardBackplane implements Backplane {
     }
   }
 
+  @WithSpan
   @Override
-  public boolean tryBecomeLeader(String electionKey) throws IOException {
+  public boolean tryBecomeLeader(@SpanAttribute("electionKey") String electionKey)
+      throws IOException {
     return callForLeaderElection(
         jedis -> getOrCreateLeaderElection().tryBecomeLeader(jedis, electionKey));
   }
 
+  @WithSpan
   @Override
-  public boolean isLeader(String electionKey) throws IOException {
+  public boolean isLeader(@SpanAttribute("electionKey") String electionKey) throws IOException {
     LeaderElection election = leaderElection;
     if (election == null) {
       return false;
@@ -612,8 +617,10 @@ public class RedisShardBackplane implements Backplane {
     return callForLeaderElection(jedis -> election.isLeader(jedis, electionKey));
   }
 
+  @WithSpan
   @Override
-  public void resignLeadership(String electionKey) throws IOException {
+  public void resignLeadership(@SpanAttribute("electionKey") String electionKey)
+      throws IOException {
     LeaderElection election = leaderElection;
     if (election == null) {
       return;

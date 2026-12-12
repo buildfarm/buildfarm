@@ -23,6 +23,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import io.prometheus.client.CollectorRegistry;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -183,6 +184,97 @@ public class LeaderElectionMockTest {
       election.addLeadershipCallback((key, isLeader) -> {});
       assertThat(election.tryBecomeLeader(jedis, ELECTION_KEY)).isTrue();
       assertThat(latch.await(5, TimeUnit.SECONDS)).isTrue();
+    }
+  }
+
+  private static double metricValue(String name, String[] labelNames, String[] labelValues) {
+    Double value = CollectorRegistry.defaultRegistry.getSampleValue(name, labelNames, labelValues);
+    return value == null ? 0.0 : value;
+  }
+
+  @Test
+  public void prometheusMetricsTrackElectionLifecycleAndErrors() {
+    String key = "metrics-lifecycle-election";
+    String[] keyOnly = {"election_key"};
+    String[] keyAndResult = {"election_key", "result"};
+    String[] keyAndState = {"election_key", "state"};
+    UnifiedJedis jedis = mock(UnifiedJedis.class);
+    when(jedis.set(anyString(), anyString(), any(SetParams.class)))
+        .thenReturn(null) // contended
+        .thenReturn("OK") // acquired #1
+        .thenReturn("OK") // acquired #2
+        .thenThrow(new JedisDataException("NOPERM")); // error
+    when(jedis.eval(anyString(), anyList(), anyList()))
+        .thenReturn(1L) // renew ok
+        .thenReturn(0L) // renew lost
+        .thenReturn(1L); // resign ok
+
+    try (LeaderElection election =
+        new LeaderElection("node-metrics", Duration.ofSeconds(60), Duration.ofSeconds(20))) {
+      assertThat(election.tryBecomeLeader(jedis, key)).isFalse();
+      assertThat(metricValue("leader_election_is_leader", keyOnly, new String[] {key}))
+          .isEqualTo(0.0);
+      assertThat(
+              metricValue(
+                  "leader_election_attempts_total", keyAndResult, new String[] {key, "contended"}))
+          .isEqualTo(1.0);
+
+      assertThat(election.tryBecomeLeader(jedis, key)).isTrue();
+      assertThat(metricValue("leader_election_is_leader", keyOnly, new String[] {key}))
+          .isEqualTo(1.0);
+      assertThat(
+              metricValue(
+                  "leader_election_attempts_total", keyAndResult, new String[] {key, "acquired"}))
+          .isEqualTo(1.0);
+      assertThat(
+              metricValue(
+                  "leader_election_leadership_changes_total",
+                  keyAndState,
+                  new String[] {key, "gained"}))
+          .isEqualTo(1.0);
+
+      assertThat(election.renewLeadership(jedis, key)).isTrue();
+      assertThat(
+              metricValue(
+                  "leader_election_renewals_total", keyAndResult, new String[] {key, "renewed"}))
+          .isEqualTo(1.0);
+
+      assertThat(election.renewLeadership(jedis, key)).isFalse();
+      assertThat(metricValue("leader_election_is_leader", keyOnly, new String[] {key}))
+          .isEqualTo(0.0);
+      assertThat(
+              metricValue(
+                  "leader_election_renewals_total", keyAndResult, new String[] {key, "lost"}))
+          .isEqualTo(1.0);
+      assertThat(
+              metricValue(
+                  "leader_election_leadership_changes_total",
+                  keyAndState,
+                  new String[] {key, "lost"}))
+          .isEqualTo(1.0);
+
+      assertThat(election.tryBecomeLeader(jedis, key)).isTrue();
+      assertThat(election.resignLeadership(jedis, key)).isTrue();
+      assertThat(metricValue("leader_election_is_leader", keyOnly, new String[] {key}))
+          .isEqualTo(0.0);
+      assertThat(
+              metricValue(
+                  "leader_election_resignations_total",
+                  keyAndResult,
+                  new String[] {key, "resigned"}))
+          .isEqualTo(1.0);
+      assertThat(
+              metricValue(
+                  "leader_election_leadership_changes_total",
+                  keyAndState,
+                  new String[] {key, "lost"}))
+          .isEqualTo(2.0);
+
+      assertThrows(JedisDataException.class, () -> election.tryBecomeLeader(jedis, key));
+      assertThat(
+              metricValue(
+                  "leader_election_attempts_total", keyAndResult, new String[] {key, "error"}))
+          .isEqualTo(1.0);
     }
   }
 }

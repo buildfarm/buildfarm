@@ -168,6 +168,7 @@ import io.grpc.protobuf.StatusProto;
 import io.grpc.stub.ServerCallStreamObserver;
 import io.grpc.stub.StreamObserver;
 import io.netty.handler.codec.http.QueryStringDecoder;
+import io.opentelemetry.instrumentation.annotations.WithSpan;
 import io.prometheus.client.Counter;
 import io.prometheus.client.Gauge;
 import io.prometheus.client.Histogram;
@@ -264,6 +265,12 @@ public class ServerInstance extends NodeInstance {
           .register();
   private static final Gauge queueSize =
       Gauge.build().name("queue_size").labelNames("queue_name").help("Queue size.").register();
+  private static final Counter dispatchedMonitorLeaderCheckErrors =
+      Counter.build()
+          .name("dispatched_monitor_leader_check_errors_total")
+          .help(
+              "Total number of errors checking DispatchedMonitor leadership (fail-open fallbacks).")
+          .register();
 
   private static final Histogram ioMetric =
       Histogram.build()
@@ -814,10 +821,12 @@ public class ServerInstance extends NodeInstance {
     }
   }
 
+  @WithSpan
   private boolean isDispatchedMonitorLeader() {
     try {
       return backplane.isLeader(ELECTION_KEY_DISPATCHEDMONITOR);
     } catch (IOException e) {
+      dispatchedMonitorLeaderCheckErrors.inc();
       log.log(Level.WARNING, "error checking leader status, assuming leader", e);
       return true;
     }

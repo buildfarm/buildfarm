@@ -14,6 +14,10 @@
 
 package build.buildfarm.common.redis;
 
+import io.opentelemetry.instrumentation.annotations.SpanAttribute;
+import io.opentelemetry.instrumentation.annotations.WithSpan;
+import io.prometheus.client.Counter;
+import io.prometheus.client.Gauge;
 import java.io.Closeable;
 import java.time.Duration;
 import java.time.Instant;
@@ -85,6 +89,43 @@ public class LeaderElection implements Closeable {
 
   // Lua script for atomic resignation - checks ownership before deleting
   private static final String RESIGN_SCRIPT = ifLeaderScript("redis.call('del', KEYS[1])");
+
+  private static final Gauge isLeaderGauge =
+      Gauge.build()
+          .name("leader_election_is_leader")
+          .labelNames("election_key")
+          .help(
+              "Whether this node currently holds leadership for an election key (1 = leader, 0 ="
+                  + " follower).")
+          .register();
+
+  private static final Counter electionAttempts =
+      Counter.build()
+          .name("leader_election_attempts_total")
+          .labelNames("election_key", "result")
+          .help("Total number of leader election acquisition attempts by outcome.")
+          .register();
+
+  private static final Counter electionRenewals =
+      Counter.build()
+          .name("leader_election_renewals_total")
+          .labelNames("election_key", "result")
+          .help("Total number of leader election lease renewal attempts by outcome.")
+          .register();
+
+  private static final Counter electionResignations =
+      Counter.build()
+          .name("leader_election_resignations_total")
+          .labelNames("election_key", "result")
+          .help("Total number of leader election resignations by outcome.")
+          .register();
+
+  private static final Counter leadershipChanges =
+      Counter.build()
+          .name("leader_election_leadership_changes_total")
+          .labelNames("election_key", "state")
+          .help("Total number of leadership state transitions.")
+          .register();
 
   /**
    * @field nodeId The unique identifier for this node (e.g., hostname, UUID)
@@ -222,7 +263,9 @@ public class LeaderElection implements Closeable {
    * @param electionKey Unique identifier for what needs a leader (e.g., "build-scheduler")
    * @return true if this node became (or already was) the leader, false otherwise
    */
-  public boolean tryBecomeLeader(UnifiedJedis jedis, String electionKey) {
+  @WithSpan
+  public boolean tryBecomeLeader(
+      UnifiedJedis jedis, @SpanAttribute("electionKey") String electionKey) {
     if (closed.get()) {
       log.warning(
           String.format(
@@ -266,12 +309,16 @@ public class LeaderElection implements Closeable {
           candidateElections.remove(electionKey);
           return false;
         }
+        electionAttempts.labels(electionKey, "acquired").inc();
+        isLeaderGauge.labels(electionKey).set(1);
         log.info(String.format("Node '%s' became leader for '%s'", nodeId, electionKey));
         notifyLeadershipChange(electionKey, true);
       } else {
         if (closed.get()) {
           candidateElections.remove(electionKey);
         }
+        electionAttempts.labels(electionKey, "contended").inc();
+        isLeaderGauge.labels(electionKey).set(0);
         log.fine(
             String.format(
                 "Node '%s' failed to become leader for '%s' (already held by another node)",
@@ -283,6 +330,7 @@ public class LeaderElection implements Closeable {
       if (!closed.get()) {
         lastErrors.put(electionKey, e);
       }
+      electionAttempts.labels(electionKey, "error").inc();
       log.log(
           Level.SEVERE,
           String.format("Error attempting to become leader for '%s'", electionKey),
@@ -299,7 +347,9 @@ public class LeaderElection implements Closeable {
    * @param electionKey Unique identifier for the election
    * @return true if renewal was successful (this node is still leader), false otherwise
    */
-  public boolean renewLeadership(UnifiedJedis jedis, String electionKey) {
+  @WithSpan
+  public boolean renewLeadership(
+      UnifiedJedis jedis, @SpanAttribute("electionKey") String electionKey) {
     if (closed.get()) {
       return false;
     }
@@ -323,8 +373,11 @@ public class LeaderElection implements Closeable {
 
       boolean renewed = Long.valueOf(1).equals(result);
       if (renewed) {
+        electionRenewals.labels(electionKey, "renewed").inc();
+        isLeaderGauge.labels(electionKey).set(1);
         log.fine(String.format("Node '%s' renewed leadership for '%s'", nodeId, electionKey));
       } else {
+        electionRenewals.labels(electionKey, "lost").inc();
         log.warning(
             String.format(
                 "Node '%s' failed to renew leadership for '%s' (lost)", nodeId, electionKey));
@@ -336,6 +389,7 @@ public class LeaderElection implements Closeable {
       if (!closed.get()) {
         lastErrors.put(electionKey, e);
       }
+      electionRenewals.labels(electionKey, "error").inc();
       log.log(Level.SEVERE, String.format("Error renewing leadership for '%s'", electionKey), e);
       handleLeadershipLoss(electionKey, state);
       throw e;
@@ -348,7 +402,8 @@ public class LeaderElection implements Closeable {
    * @param electionKey Unique identifier for the election
    * @return true if this node is the current leader, false otherwise
    */
-  public boolean isLeader(UnifiedJedis jedis, String electionKey) {
+  @WithSpan
+  public boolean isLeader(UnifiedJedis jedis, @SpanAttribute("electionKey") String electionKey) {
     if (closed.get()) {
       return false;
     }
@@ -380,7 +435,9 @@ public class LeaderElection implements Closeable {
    * @param electionKey Unique identifier for the election
    * @return The node ID of the current leader, or null if there is no leader
    */
-  public String getCurrentLeader(UnifiedJedis jedis, String electionKey) {
+  @WithSpan
+  public String getCurrentLeader(
+      UnifiedJedis jedis, @SpanAttribute("electionKey") String electionKey) {
     if (closed.get()) {
       return null;
     }
@@ -420,7 +477,9 @@ public class LeaderElection implements Closeable {
    * @param electionKey Unique identifier for the election
    * @return true if resignation was successful, false if not currently leader
    */
-  public boolean resignLeadership(UnifiedJedis jedis, String electionKey) {
+  @WithSpan
+  public boolean resignLeadership(
+      UnifiedJedis jedis, @SpanAttribute("electionKey") String electionKey) {
     return resignLeadership(jedis, electionKey, false);
   }
 
@@ -449,11 +508,14 @@ public class LeaderElection implements Closeable {
 
       boolean resigned = Long.valueOf(1).equals(result);
       if (resigned) {
+        electionResignations.labels(electionKey, "resigned").inc();
         if (activeElections.remove(electionKey, state)) {
+          isLeaderGauge.labels(electionKey).set(0);
           log.info(String.format("Node '%s' resigned leadership for '%s'", nodeId, electionKey));
           notifyLeadershipChange(electionKey, false);
         }
       } else {
+        electionResignations.labels(electionKey, "not_leader").inc();
         log.warning(
             String.format(
                 "Node '%s' failed to resign leadership for '%s' (not current leader)",
@@ -463,6 +525,7 @@ public class LeaderElection implements Closeable {
 
       return resigned;
     } catch (JedisException e) {
+      electionResignations.labels(electionKey, "error").inc();
       log.log(Level.SEVERE, String.format("Error resigning leadership for '%s'", electionKey), e);
       throw e;
     }
@@ -560,6 +623,7 @@ public class LeaderElection implements Closeable {
         Thread.currentThread().interrupt();
       }
 
+      activeElections.keySet().forEach(electionKey -> isLeaderGauge.labels(electionKey).set(0));
       activeElections.clear();
       candidateElections.clear();
       lastErrors.clear();
@@ -627,11 +691,15 @@ public class LeaderElection implements Closeable {
    * @param jedis UnifiedJedis client for Redis operations
    * @param electionKey Unique identifier for the election
    */
-  public void stopParticipating(UnifiedJedis jedis, String electionKey) {
+  @WithSpan
+  public void stopParticipating(
+      UnifiedJedis jedis, @SpanAttribute("electionKey") String electionKey) {
     candidateElections.remove(electionKey);
     lastErrors.remove(electionKey);
     if (activeElections.containsKey(electionKey)) {
       resignLeadership(jedis, electionKey);
+    } else {
+      isLeaderGauge.labels(electionKey).set(0);
     }
   }
 
@@ -642,6 +710,7 @@ public class LeaderElection implements Closeable {
    */
   private void handleLeadershipLoss(String electionKey, ElectionState expectedState) {
     if (activeElections.remove(electionKey, expectedState)) {
+      isLeaderGauge.labels(electionKey).set(0);
       log.warning(String.format("Node '%s' lost leadership for '%s'", nodeId, electionKey));
       notifyLeadershipChange(electionKey, false);
     }
@@ -665,6 +734,7 @@ public class LeaderElection implements Closeable {
    * @param isLeader true if leadership was gained, false if lost
    */
   private void notifyLeadershipChange(String electionKey, boolean isLeader) {
+    leadershipChanges.labels(electionKey, isLeader ? "gained" : "lost").inc();
     if (leadershipCallbacks.isEmpty()) {
       return;
     }

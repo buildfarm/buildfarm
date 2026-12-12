@@ -102,6 +102,7 @@ import io.grpc.StatusRuntimeException;
 import io.grpc.protobuf.StatusProto;
 import io.grpc.stub.ServerCallStreamObserver;
 import io.grpc.stub.StreamObserver;
+import io.prometheus.client.CollectorRegistry;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -1435,11 +1436,19 @@ public class ServerInstanceTest {
             /* actionCacheFetchService= */ listeningDecorator(newSingleThreadExecutor()),
             false);
     try {
+      Double errorsBefore =
+          CollectorRegistry.defaultRegistry.getSampleValue(
+              "dispatched_monitor_leader_check_errors_total");
+      double initialErrors = errorsBefore == null ? 0.0 : errorsBefore;
       monitorInstance.start("monitor/test:0000");
       verify(failingLeaderBackplane, times(1))
           .tryBecomeLeader(ServerInstance.ELECTION_KEY_DISPATCHEDMONITOR);
       verify(failingLeaderBackplane, org.mockito.Mockito.timeout(5000).atLeastOnce())
           .scanDispatchedOperations(anyString(), org.mockito.ArgumentMatchers.anyInt());
+      Double errorsAfter =
+          CollectorRegistry.defaultRegistry.getSampleValue(
+              "dispatched_monitor_leader_check_errors_total");
+      assertThat(errorsAfter).isGreaterThan(initialErrors);
     } finally {
       monitorInstance.stop();
     }
