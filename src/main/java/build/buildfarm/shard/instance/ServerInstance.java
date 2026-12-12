@@ -904,8 +904,8 @@ public class ServerInstance extends NodeInstance {
       throw new RuntimeException(e.getCause());
     }
     if (digest.getSize() == POPULATE_SIZE_FOR_HASH) {
-      Digest responseDigest = Iterables.getOnlyElement(missingOrPopulated);
-      if (responseDigest.getSizeBytes() == POPULATE_SIZE_FOR_HASH) {
+      Digest responseDigest = Iterables.getOnlyElement(missingOrPopulated, null);
+      if (responseDigest == null || responseDigest.getSizeBytes() == POPULATE_SIZE_FOR_HASH) {
         return false;
       }
       result.mergeFrom(responseDigest);
