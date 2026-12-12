@@ -994,6 +994,66 @@ public class ServerInstanceTest {
     instance.requeueOperation(queueEntry, Durations.fromSeconds(60)).get();
   }
 
+  private build.buildfarm.v1test.Digest getBlobWithLocations(Set<String> locations)
+      throws Exception {
+    when(mockBackplane.getStorageWorkers()).thenReturn(shardWorkers("worker"));
+    ByteString content = ByteString.copyFromUtf8("blob");
+    build.buildfarm.v1test.Digest digest = DIGEST_UTIL.compute(content);
+    provideBlob(digest, content);
+    when(mockBackplane.getBlobLocationSet(eq(digest))).thenReturn(locations);
+    instance.getBlob(
+        Compressor.Value.IDENTITY,
+        digest,
+        0,
+        digest.getSize(),
+        mock(ServerCallStreamObserver.class),
+        RequestMetadata.getDefaultInstance());
+    return digest;
+  }
+
+  @Test
+  public void getBlobPrunesInactiveLocationsWhenEnabled() throws Exception {
+    instance.getBuildFarmConfigs().getServer().setPruneInactiveBlobLocations(true);
+    try {
+      build.buildfarm.v1test.Digest digest =
+          getBlobWithLocations(ImmutableSet.of("worker", "departed-1", "departed-2"));
+      verify(mockBackplane, times(1))
+          .adjustBlobLocations(
+              eq(digest), eq(ImmutableSet.of()), eq(ImmutableSet.of("departed-1", "departed-2")));
+    } finally {
+      instance.getBuildFarmConfigs().getServer().setPruneInactiveBlobLocations(false);
+    }
+  }
+
+  @Test
+  public void getBlobKeepsLocationsWhenPruningDisabled() throws Exception {
+    getBlobWithLocations(ImmutableSet.of("worker", "departed-1"));
+    verify(mockBackplane, never()).adjustBlobLocations(any(), any(), any());
+  }
+
+  @Test
+  public void getBlobDoesNotPruneWithoutStorageWorkers() throws Exception {
+    instance.getBuildFarmConfigs().getServer().setPruneInactiveBlobLocations(true);
+    try {
+      when(mockBackplane.getStorageWorkers()).thenReturn(ImmutableList.of());
+      ByteString content = ByteString.copyFromUtf8("blob");
+      build.buildfarm.v1test.Digest digest = DIGEST_UTIL.compute(content);
+      when(mockBackplane.getBlobLocationSet(eq(digest))).thenReturn(ImmutableSet.of("departed-1"));
+      instance.getBlob(
+          Compressor.Value.IDENTITY,
+          digest,
+          0,
+          digest.getSize(),
+          mock(ServerCallStreamObserver.class),
+          RequestMetadata.getDefaultInstance());
+      verify(mockBackplane, never())
+          .adjustBlobLocations(
+              eq(digest), eq(ImmutableSet.of()), eq(ImmutableSet.of("departed-1")));
+    } finally {
+      instance.getBuildFarmConfigs().getServer().setPruneInactiveBlobLocations(false);
+    }
+  }
+
   @Test
   public void blobsAreMissingWhenWorkersIsEmpty() throws Exception {
     when(mockBackplane.getStorageWorkers()).thenReturn(ImmutableList.of());
