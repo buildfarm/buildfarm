@@ -16,6 +16,7 @@ package build.buildfarm.shard;
 
 import static build.buildfarm.common.Scannable.SENTINEL_PAGE_TOKEN;
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.truth.Truth.assertThat;
 import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
 import static com.google.common.util.concurrent.Futures.immediateFuture;
 import static org.mockito.Mockito.any;
@@ -38,6 +39,7 @@ import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.UncheckedExecutionException;
 import com.google.protobuf.Duration;
 import com.google.protobuf.util.Durations;
+import io.prometheus.client.CollectorRegistry;
 import java.io.IOException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -249,5 +251,148 @@ public class DispatchedMonitorTest {
   public void getOnlyInterruptiblyShouldWrapCheckedExceptions() throws InterruptedException {
     DispatchedMonitor.getOnlyInterruptibly(
         immediateFailedFuture(new IOException("spurious io exception")));
+  }
+
+  private static double iterationMetric(String result) {
+    Double value =
+        CollectorRegistry.defaultRegistry.getSampleValue(
+            "dispatched_monitor_iterations_total", new String[] {"result"}, new String[] {result});
+    return value == null ? 0.0 : value;
+  }
+
+  private static double requeuedMetric() {
+    Double value =
+        CollectorRegistry.defaultRegistry.getSampleValue("dispatched_monitor_requeued_total");
+    return value == null ? 0.0 : value;
+  }
+
+  @Test
+  public void shouldSkipIterationWhenNotLeader() throws Exception {
+    Scannable<DispatchedOperation> location = mock(Scannable.class);
+    double skippedBefore = iterationMetric("skipped");
+    double executedBefore = iterationMetric("executed");
+
+    DispatchedMonitor dispatchedMonitor =
+        new DispatchedMonitor(
+            /* shouldStop= */ () -> false,
+            /* isLeader= */ () -> false,
+            location,
+            requeuer,
+            /* intervalSeconds= */ 0,
+            /* requeueDelay= */ Durations.fromSeconds(1));
+    dispatchedMonitor.iterate();
+
+    verifyNoInteractions(location);
+    verifyNoInteractions(requeuer);
+    assertThat(iterationMetric("skipped")).isEqualTo(skippedBefore + 1.0);
+    assertThat(iterationMetric("executed")).isEqualTo(executedBefore);
+  }
+
+  @Test
+  public void shouldSkipAllRunLoopIterationsWhenNotLeader() {
+    Scannable<DispatchedOperation> location = mock(Scannable.class);
+    BooleanSupplier shouldStop = mock(BooleanSupplier.class);
+    when(shouldStop.getAsBoolean()).thenReturn(false).thenReturn(false).thenReturn(true);
+    BooleanSupplier isLeader = mock(BooleanSupplier.class);
+    when(isLeader.getAsBoolean()).thenReturn(false);
+    double skippedBefore = iterationMetric("skipped");
+
+    DispatchedMonitor dispatchedMonitor =
+        new DispatchedMonitor(
+            shouldStop,
+            isLeader,
+            location,
+            requeuer,
+            /* intervalSeconds= */ 0,
+            /* requeueDelay= */ Durations.fromSeconds(1));
+    dispatchedMonitor.run();
+
+    verifyNoInteractions(location);
+    verifyNoInteractions(requeuer);
+    verify(isLeader, times(2)).getAsBoolean();
+    assertThat(iterationMetric("skipped")).isEqualTo(skippedBefore + 2.0);
+  }
+
+  @Test
+  public void shouldResumeScanningWhenLeadershipIsGainedAndSkipWhenLost() throws Exception {
+    QueueEntry queueEntry =
+        QueueEntry.newBuilder()
+            .setExecuteEntry(
+                ExecuteEntry.newBuilder().setOperationName("overdue-operation").build())
+            .build();
+    Iterable<DispatchedOperation> dispatchedOperations =
+        ImmutableList.of(
+            DispatchedOperation.newBuilder().setRequeueAt(0).setQueueEntry(queueEntry).build());
+    Scannable<DispatchedOperation> location = new IterableScannable(dispatchedOperations);
+    when(requeuer.apply(eq(queueEntry), any(Duration.class))).thenReturn(immediateFuture(null));
+
+    AtomicBoolean leader = new AtomicBoolean(false);
+    double skippedBefore = iterationMetric("skipped");
+    double executedBefore = iterationMetric("executed");
+    double requeuedBefore = requeuedMetric();
+
+    DispatchedMonitor dispatchedMonitor =
+        new DispatchedMonitor(
+            /* shouldStop= */ () -> false,
+            leader::get,
+            location,
+            requeuer,
+            /* intervalSeconds= */ 0,
+            /* requeueDelay= */ Durations.fromSeconds(1));
+
+    // Follower: skips scan and requeue.
+    dispatchedMonitor.iterate();
+    verifyNoInteractions(requeuer);
+    assertThat(iterationMetric("skipped")).isEqualTo(skippedBefore + 1.0);
+    assertThat(iterationMetric("executed")).isEqualTo(executedBefore);
+    assertThat(requeuedMetric()).isEqualTo(requeuedBefore);
+
+    // Gains leadership: scans and requeues overdue operation.
+    leader.set(true);
+    dispatchedMonitor.iterate();
+    verify(requeuer, times(1)).apply(queueEntry, Durations.fromSeconds(1));
+    assertThat(iterationMetric("executed")).isEqualTo(executedBefore + 1.0);
+    assertThat(requeuedMetric()).isEqualTo(requeuedBefore + 1.0);
+
+    // Loses leadership: skips again without requeuing.
+    leader.set(false);
+    dispatchedMonitor.iterate();
+    verifyNoMoreInteractions(requeuer);
+    assertThat(iterationMetric("skipped")).isEqualTo(skippedBefore + 2.0);
+    assertThat(iterationMetric("executed")).isEqualTo(executedBefore + 1.0);
+    assertThat(requeuedMetric()).isEqualTo(requeuedBefore + 1.0);
+  }
+
+  @Test
+  public void shouldSkipOnlyNonLeaderIterationsAcrossRunLoop() throws IOException {
+    Scannable<DispatchedOperation> location = mock(Scannable.class);
+    when(location.scan(any(Integer.class), any(String.class), any(Consumer.class)))
+        .thenReturn(SENTINEL_PAGE_TOKEN);
+    BooleanSupplier shouldStop = mock(BooleanSupplier.class);
+    when(shouldStop.getAsBoolean())
+        .thenReturn(false)
+        .thenReturn(false)
+        .thenReturn(false)
+        .thenReturn(true);
+    BooleanSupplier isLeader = mock(BooleanSupplier.class);
+    when(isLeader.getAsBoolean()).thenReturn(false).thenReturn(true).thenReturn(false);
+
+    double skippedBefore = iterationMetric("skipped");
+    double executedBefore = iterationMetric("executed");
+
+    DispatchedMonitor dispatchedMonitor =
+        new DispatchedMonitor(
+            shouldStop,
+            isLeader,
+            location,
+            requeuer,
+            /* intervalSeconds= */ 0,
+            /* requeueDelay= */ Durations.fromSeconds(1));
+    dispatchedMonitor.run();
+
+    verify(isLeader, times(3)).getAsBoolean();
+    verify(location, times(1)).scan(any(Integer.class), any(String.class), any(Consumer.class));
+    assertThat(iterationMetric("skipped")).isEqualTo(skippedBefore + 2.0);
+    assertThat(iterationMetric("executed")).isEqualTo(executedBefore + 1.0);
   }
 }
