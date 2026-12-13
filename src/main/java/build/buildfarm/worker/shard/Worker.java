@@ -115,6 +115,7 @@ import com.google.common.util.concurrent.FutureCallback;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.ListeningExecutorService;
+import com.google.common.util.concurrent.SettableFuture;
 import com.google.longrunning.Operation;
 import com.google.protobuf.Any;
 import com.google.protobuf.ByteString;
@@ -162,7 +163,9 @@ import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.stream.Collectors;
@@ -236,6 +239,8 @@ public final class Worker extends LoggingMain {
   private LoadingCache<String, StubInstance> workerStubs;
   private AtomicBoolean released = new AtomicBoolean(true);
   private AtomicBoolean shutdownInitiated = new AtomicBoolean(false);
+  private final SettableFuture<Void> initialRegistration = SettableFuture.create();
+  private volatile Thread failsafeRegistrationThread;
   private boolean startWritable = true;
   private SdkTracerProvider oTelSdkTracerProvider;
   private final PrometheusPublisher prometheusPublisher = new PrometheusPublisher();
@@ -672,10 +677,24 @@ public final class Worker extends LoggingMain {
   }
 
   private void onStoragePut(Digest digest) {
+    announceBlobLocation(
+        backplane,
+        configs.getWorker().getCapabilities().isCas(),
+        configs.getWorker().getPublicName(),
+        initialRegistration,
+        digest);
+  }
+
+  static void announceBlobLocation(
+      Backplane backplane,
+      boolean isCas,
+      String publicName,
+      ListenableFuture<Void> initialRegistration,
+      Digest digest) {
     try {
       // if the worker is a CAS member, it can send/modify blobs in the backplane.
-      if (configs.getWorker().getCapabilities().isCas()) {
-        backplane.addBlobLocation(digest, configs.getWorker().getPublicName());
+      if (isCas) {
+        backplane.addBlobLocation(digest, publicName);
       }
     } catch (IOException e) {
       throw Status.fromThrowable(e).asRuntimeException();
@@ -693,7 +712,7 @@ public final class Worker extends LoggingMain {
     }
   }
 
-  private void removeWorker(String name) {
+  private static void removeWorker(Backplane backplane, String name) {
     try {
       backplane.removeWorker(name, "removing self prior to initialization");
     } catch (IOException e) {
@@ -705,10 +724,15 @@ public final class Worker extends LoggingMain {
     }
   }
 
-  private void addBlobsLocation(List<Digest> digests, String name) {
+  private static void addBlobsLocation(
+      Backplane backplane,
+      boolean isCas,
+      BooleanSupplier isStopped,
+      List<Digest> digests,
+      String name) {
     while (!backplane.isStopped()) {
       try {
-        if (configs.getWorker().getCapabilities().isCas()) {
+        if (isCas) {
           backplane.addBlobsLocation(digests, name);
         }
         return;
@@ -722,7 +746,7 @@ public final class Worker extends LoggingMain {
     throw Status.UNAVAILABLE.withDescription("backplane was stopped").asRuntimeException();
   }
 
-  private void addWorker(ShardWorker worker) {
+  private static void addWorker(Backplane backplane, ShardWorker worker) {
     while (!backplane.isStopped()) {
       try {
         backplane.addWorker(worker);
@@ -737,14 +761,33 @@ public final class Worker extends LoggingMain {
     throw Status.UNAVAILABLE.withDescription("backplane was stopped").asRuntimeException();
   }
 
-  private void startFailsafeRegistration(Supplier<Boolean> isReadOnly) {
-    String endpoint = configs.getWorker().getPublicName();
-    ShardWorker.Builder worker = ShardWorker.newBuilder().setEndpoint(endpoint);
-    worker.setWorkerType(configs.getWorker().getWorkerType());
-    worker.setFirstRegisteredAt(loadWorkerStartTimeInMillis());
-    int registrationIntervalMillis = 10000;
+  private boolean isWorkerPausedFromNewWork() {
+    try {
+      File pausedFile = new File(configs.getWorker().getRoot() + "/.paused");
+      if (pausedFile.exists() && !isPaused) {
+        isPaused = true;
+        log.log(Level.INFO, "The current worker is paused from taking on new work!");
+        context.prepareForGracefulShutdown();
+        workerPausedMetric.inc();
+      }
+    } catch (Exception e) {
+      log.log(Level.WARNING, "Could not open .paused file.", e);
+    }
+    return isPaused;
+  }
+
+  static Thread startFailsafeRegistration(
+      Backplane backplane,
+      ShardWorker.Builder worker,
+      Supplier<Boolean> isReadOnly,
+      BooleanSupplier isPausedOrShuttingDown,
+      BooleanSupplier isStopped,
+      SettableFuture<Void> initialRegistration,
+      int registrationIntervalMillis,
+      int pollIntervalMillis) {
     int registrationOffsetMillis = registrationIntervalMillis * 3;
-    new Thread(
+    Thread thread =
+        new Thread(
             new Runnable() {
               long workerRegistrationExpiresAt = 0;
 
@@ -759,28 +802,11 @@ public final class Worker extends LoggingMain {
                 return now + registrationIntervalMillis;
               }
 
-              boolean isWorkerPausedFromNewWork() {
-                try {
-                  File pausedFile = new File(configs.getWorker().getRoot() + "/.paused");
-                  if (pausedFile.exists() && !isPaused) {
-                    isPaused = true;
-                    log.log(Level.INFO, "The current worker is paused from taking on new work!");
-                    context.prepareForGracefulShutdown();
-                    workerPausedMetric.inc();
-                  }
-                } catch (Exception e) {
-                  log.log(Level.WARNING, "Could not open .paused file.", e);
-                }
-                return isPaused;
-              }
-
               void registerIfExpired() {
                 long now = System.currentTimeMillis();
-                if (now >= workerRegistrationExpiresAt
-                    && !context.inGracefulShutdown()
-                    && !isWorkerPausedFromNewWork()) {
+                if (now >= workerRegistrationExpiresAt && !isPausedOrShuttingDown.getAsBoolean()) {
                   // worker must be registered to match
-                  addWorker(nextRegistration(now));
+                  addWorker(backplane, nextRegistration(now));
                   // update every 10 seconds
                   workerRegistrationExpiresAt = nextInterval(now);
                 }
@@ -789,17 +815,46 @@ public final class Worker extends LoggingMain {
               @Override
               public void run() {
                 try {
-                  while (server != null && !server.isShutdown()) {
+                  while (!isStopped.getAsBoolean()) {
                     registerIfExpired();
-                    SECONDS.sleep(1);
+                    Thread.sleep(pollIntervalMillis);
                   }
                 } catch (InterruptedException e) {
                   // ignore
                 }
               }
             },
-            "Worker.failsafeRegistration")
-        .start();
+            "Worker.failsafeRegistration");
+    thread.start();
+    return thread;
+  }
+
+  static ListenableFuture<Void> startStorageAndRegistration(
+      Backplane backplane,
+      ExecFileSystem execFileSystem,
+      Server server,
+      String publicName,
+      boolean isCas,
+      Predicate<String> isValidRootEntry,
+      boolean skipLoad,
+      boolean startWritable,
+      BooleanSupplier isStopped,
+      SettableFuture<Void> initialRegistration,
+      Executor announceExecutor,
+      Runnable startRegistration)
+      throws IOException, InterruptedException {
+    removeWorker(backplane, publicName);
+
+    ListenableFuture<Void> fileSystemStarted =
+        execFileSystem.start(
+            (digests) -> addBlobsLocation(backplane, isCas, isStopped, digests, publicName),
+            isValidRootEntry,
+            skipLoad,
+            startWritable);
+
+    server.start();
+    startRegistration.run();
+    return fileSystemStarted;
   }
 
   private long loadWorkerStartTimeInMillis() {
@@ -1211,21 +1266,51 @@ public final class Worker extends LoggingMain {
             completeStage);
     server = createServer(serverBuilder, instance, workerProfileService);
 
-    removeWorker(configs.getWorker().getPublicName());
-
     // ignore filename of specified fs ACs in clean
     Set<String> permittedRootEntries =
         acs.stream().map(AC::getFilename).collect(Collectors.toUnmodifiableSet());
 
     boolean skipLoad = configs.getWorker().getStorages().getFirst().isSkipLoad();
+    Backplane startedBackplane = backplane;
+    Server startedServer = server;
+    BooleanSupplier isStopped =
+        () ->
+            startedBackplane.isStopped()
+                || shutdownInitiated.get()
+                || startedServer.isShutdown();
+    BooleanSupplier isPausedOrShuttingDown =
+        () -> context.inGracefulShutdown() || isWorkerPausedFromNewWork();
     ListenableFuture<Void> fileSystemStarted =
-        execFileSystem.start(
-            (digests) -> addBlobsLocation(digests, configs.getWorker().getPublicName()),
+        startStorageAndRegistration(
+            startedBackplane,
+            execFileSystem,
+            startedServer,
+            configs.getWorker().getPublicName(),
+            configs.getWorker().getCapabilities().isCas(),
             permittedRootEntries::contains,
             skipLoad,
-            startWritable);
+            startWritable,
+            isStopped,
+            initialRegistration,
+            removeDirectoryService,
+            () -> {
+              ShardWorker.Builder worker =
+                  ShardWorker.newBuilder()
+                      .setEndpoint(configs.getWorker().getPublicName())
+                      .setWorkerType(configs.getWorker().getWorkerType())
+                      .setFirstRegisteredAt(loadWorkerStartTimeInMillis());
+              failsafeRegistrationThread =
+                  startFailsafeRegistration(
+                      startedBackplane,
+                      worker,
+                      storage::isReadOnly,
+                      isPausedOrShuttingDown,
+                      isStopped,
+                      initialRegistration,
+                      /* registrationIntervalMillis= */ 10000,
+                      /* pollIntervalMillis= */ 1000);
+            });
 
-    server.start();
     Futures.addCallback(
         fileSystemStarted,
         new FutureCallback<>() {
@@ -1243,7 +1328,6 @@ public final class Worker extends LoggingMain {
           }
         },
         directExecutor());
-    startFailsafeRegistration(storage::isReadOnly);
 
     pipeline.start();
     healthCheckMetric.labels("start").inc();
