@@ -15,9 +15,10 @@
 package build.buildfarm.common;
 
 import io.prometheus.client.Gauge;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
-import java.util.stream.Collectors;
 import lombok.extern.java.Log;
 import redis.clients.jedis.Jedis;
 import redis.clients.jedis.JedisCluster;
@@ -87,9 +88,50 @@ public class WorkerIndexer {
    * @param settings Settings on how to traverse the CAS and which worker to remove.
    * @param results Accumulating results from performing reindexing.
    */
+  static final int DIRTY_BATCH_SIZE = 256;
+
+  private record DirtyEntry(String casKey, Set<String> hosts) {}
+
   @FunctionalInterface
   private interface NodeScanner {
     ScanResult<String> scan(String cursor, ScanParams params);
+  }
+
+  private static Set<String> flushDirtyBatch(
+      UnifiedJedis cluster,
+      String nodeName,
+      CasIndexSettings settings,
+      List<DirtyEntry> dirtyBatch,
+      CasIndexResults nodeResults) {
+    // Re-verify against the live storage workers hash after SMEMBERS for every key in the batch
+    // (T2 > max(T1,i)) so a worker that registered after the initial snapshot is not pruned.
+    Set<String> refreshedWorkers = cluster.hkeys(settings.storageWorkersHashName);
+    if (refreshedWorkers == null || refreshedWorkers.isEmpty()) {
+      log.warning(
+          String.format(
+              "Aborting CAS Indexer for Node %s: no workers in %s during re-verification.",
+              nodeName, settings.storageWorkersHashName));
+      return null;
+    }
+    for (DirtyEntry entry : dirtyBatch) {
+      nodeResults.totalKeys++;
+      Set<String> inactiveHosts = new HashSet<>();
+      for (String host : entry.hosts()) {
+        if (!refreshedWorkers.contains(host)) {
+          inactiveHosts.add(host);
+        }
+      }
+      if (inactiveHosts.isEmpty()) {
+        continue;
+      }
+      nodeResults.removedHosts += inactiveHosts.size();
+      if (inactiveHosts.size() == entry.hosts().size()) {
+        nodeResults.removedKeys++;
+      }
+      cluster.srem(entry.casKey(), inactiveHosts.toArray(new String[0]));
+    }
+    dirtyBatch.clear();
+    return refreshedWorkers;
   }
 
   @SuppressWarnings({"unchecked", "rawtypes"})
@@ -99,11 +141,9 @@ public class WorkerIndexer {
       NodeScanner scanner,
       CasIndexSettings settings,
       CasIndexResults results) {
-    Long totalKeys = 0L;
-    Long removedKeys = 0L;
-    Long removedHosts = 0L;
+    CasIndexResults nodeResults = new CasIndexResults();
     Set<String> activeWorkers = cluster.hkeys(settings.storageWorkersHashName);
-    if (activeWorkers.isEmpty()) {
+    if (activeWorkers == null || activeWorkers.isEmpty()) {
       log.warning(
           String.format(
               "Skipping CAS Indexer for Node %s: no workers in %s.",
@@ -122,35 +162,47 @@ public class WorkerIndexer {
     params.match(settings.casQuery);
     params.count(settings.scanAmount);
 
+    List<DirtyEntry> dirtyBatch = new ArrayList<>();
     String cursor = "0";
     ScanResult scanResult;
+    boolean aborted = false;
     do {
       scanResult = scanner.scan(cursor, params);
       if (scanResult != null) {
         List<String> casKeys = scanResult.getResult();
         for (String casKey : casKeys) {
-          totalKeys++;
           Set<String> hosts = cluster.smembers(casKey);
-          Set<String> inactiveHosts =
-              hosts.stream()
-                  .filter(host -> !activeWorkers.contains(host))
-                  .collect(Collectors.toSet());
-          if (inactiveHosts.isEmpty()) {
+          if (hosts == null || hosts.isEmpty() || activeWorkers.containsAll(hosts)) {
+            nodeResults.totalKeys++;
             continue;
           }
-          removedHosts += inactiveHosts.size();
-          if (inactiveHosts.size() == hosts.size()) {
-            removedKeys++;
+          dirtyBatch.add(new DirtyEntry(casKey, hosts));
+          if (dirtyBatch.size() >= DIRTY_BATCH_SIZE) {
+            Set<String> refreshedWorkers =
+                flushDirtyBatch(cluster, nodeName, settings, dirtyBatch, nodeResults);
+            if (refreshedWorkers == null) {
+              aborted = true;
+              break;
+            }
+            activeWorkers = refreshedWorkers;
           }
-          cluster.srem(casKey, inactiveHosts.toArray(new String[0]));
+        }
+        if (!aborted && !dirtyBatch.isEmpty()) {
+          Set<String> refreshedWorkers =
+              flushDirtyBatch(cluster, nodeName, settings, dirtyBatch, nodeResults);
+          if (refreshedWorkers == null) {
+            aborted = true;
+          } else {
+            activeWorkers = refreshedWorkers;
+          }
         }
         cursor = scanResult.getCursor();
       }
-    } while (!cursor.equals("0"));
-    results.totalKeys += totalKeys;
-    results.removedKeys += removedKeys;
-    results.removedHosts += removedHosts;
-    indexerHostsRemovedGauge.labels(nodeName).set(removedHosts);
-    indexerKeysRemovedGauge.labels(nodeName).set(removedKeys);
+    } while (!aborted && !cursor.equals("0"));
+    results.totalKeys += nodeResults.totalKeys;
+    results.removedKeys += nodeResults.removedKeys;
+    results.removedHosts += nodeResults.removedHosts;
+    indexerHostsRemovedGauge.labels(nodeName).set(nodeResults.removedHosts);
+    indexerKeysRemovedGauge.labels(nodeName).set(nodeResults.removedKeys);
   }
 }
