@@ -93,6 +93,7 @@ public class FastCDCChunker implements Iterator<Blob> {
     return ByteBuffer.wrap(bytes, 0, 8).getLong();
   }
 
+  // candidate for 'boxed()'?
   private static Stream<Long> gearStream() {
     // GEAR table: 256 64-bit integers for the rolling hash, computed as:
     //   GEAR[i] = high_64_bits(MD5(byte[SEED_LENGTH].fill(i))) for i in 0..255

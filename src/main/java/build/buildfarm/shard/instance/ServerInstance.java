@@ -16,12 +16,15 @@ package build.buildfarm.shard.instance;
 
 import static build.buildfarm.cas.ContentAddressableStorage.NOT_FOUND;
 import static build.buildfarm.cas.ContentAddressableStorage.OK;
+import static build.buildfarm.cas.ContentAddressableStorage.POPULATE_SIZE_FOR_HASH;
+import static build.buildfarm.cas.ContentAddressableStorage.filterMissingDigests;
 import static build.buildfarm.common.Actions.asExecutionStatus;
 import static build.buildfarm.common.Actions.checkPreconditionFailure;
 import static build.buildfarm.common.Actions.invalidActionVerboseMessage;
 import static build.buildfarm.common.Errors.VIOLATION_TYPE_INVALID;
 import static build.buildfarm.common.Errors.VIOLATION_TYPE_MISSING;
 import static build.buildfarm.common.config.Backplane.BACKPLANE_TYPE.SHARD;
+import static build.buildfarm.common.grpc.Channels.createChannel;
 import static build.buildfarm.shard.Util.SHARD_IS_RETRIABLE;
 import static build.buildfarm.shard.Util.correctMissingBlob;
 import static com.google.common.base.Preconditions.checkState;
@@ -48,6 +51,8 @@ import static net.javacrumbs.futureconverter.java8guava.FutureConverter.toComple
 import static net.javacrumbs.futureconverter.java8guava.FutureConverter.toListenableFuture;
 
 import build.bazel.remote.execution.v2.Action;
+import build.bazel.remote.execution.v2.ActionCacheGrpc;
+import build.bazel.remote.execution.v2.ActionCacheGrpc.ActionCacheFutureStub;
 import build.bazel.remote.execution.v2.ActionCacheUpdateCapabilities;
 import build.bazel.remote.execution.v2.ActionResult;
 import build.bazel.remote.execution.v2.BatchReadBlobsResponse.Response;
@@ -71,6 +76,7 @@ import build.bazel.remote.execution.v2.ResultsCachePolicy;
 import build.bazel.remote.execution.v2.SymlinkAbsolutePathStrategy;
 import build.bazel.remote.execution.v2.ToolDetails;
 import build.buildfarm.ac.ActionCache;
+import build.buildfarm.ac.ActionCache.NullActionCache;
 import build.buildfarm.backplane.Backplane;
 import build.buildfarm.common.BuildfarmExecutors;
 import build.buildfarm.common.CasIndexResults;
@@ -87,8 +93,10 @@ import build.buildfarm.common.TreeIterator;
 import build.buildfarm.common.TreeIterator.DirectoryEntry;
 import build.buildfarm.common.Watcher;
 import build.buildfarm.common.Write;
+import build.buildfarm.common.config.AC;
 import build.buildfarm.common.config.BuildfarmConfigs;
 import build.buildfarm.common.function.CountingConsumer;
+import build.buildfarm.common.grpc.DeadlineStubSupplier;
 import build.buildfarm.common.grpc.UniformDelegateServerCallStreamObserver;
 import build.buildfarm.common.redis.RedisHashtags;
 import build.buildfarm.instance.Instance;
@@ -104,8 +112,10 @@ import build.buildfarm.shard.WorkerStubs;
 import build.buildfarm.shard.WorkersCallback;
 import build.buildfarm.shard.Writes;
 import build.buildfarm.shard.ac.ShardActionCache;
+import build.buildfarm.shard.ac.WorkerShardActionCache;
 import build.buildfarm.shard.backplane.RedisShardBackplane;
 import build.buildfarm.shard.codec.ShardCodec;
+import build.buildfarm.stub.ac.StubActionCache;
 import build.buildfarm.v1test.BackplaneStatus;
 import build.buildfarm.v1test.BatchWorkerProfilesResponse;
 import build.buildfarm.v1test.DispatchedOperation;
@@ -126,8 +136,10 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Stopwatch;
 import com.google.common.base.Strings;
 import com.google.common.cache.LoadingCache;
+import com.google.common.collect.FluentIterable;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Iterables;
+import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import com.google.common.util.concurrent.FutureCallback;
 import com.google.common.util.concurrent.Futures;
@@ -145,6 +157,7 @@ import com.google.protobuf.Timestamp;
 import com.google.protobuf.util.Durations;
 import com.google.protobuf.util.Timestamps;
 import com.google.rpc.PreconditionFailure;
+import io.grpc.Channel;
 import io.grpc.Context;
 import io.grpc.Deadline;
 import io.grpc.Status;
@@ -271,6 +284,7 @@ public class ServerInstance extends NodeInstance {
   private final ActionCache actionCache;
   private final RemoteInputStreamFactory remoteInputStreamFactory;
   private final com.google.common.cache.LoadingCache<String, StubInstance> workerStubs;
+  private final Random rand;
   private final Thread dispatchedMonitor;
   private final Duration maxActionTimeout;
   private AsyncCache<build.buildfarm.v1test.Digest, Directory> directoryCache;
@@ -280,7 +294,6 @@ public class ServerInstance extends NodeInstance {
 
   private final Writes writes = new Writes(this::writeInstanceSupplier);
   private final Set<build.buildfarm.v1test.Digest> pruningBlobs = ConcurrentHashMap.newKeySet();
-  private final Random rand = new Random();
   private final int maxCpu;
   private final int maxRequeueAttempts;
 
@@ -323,27 +336,80 @@ public class ServerInstance extends NodeInstance {
   }
 
   public ServerInstance(String name, String identifier, Runnable onStop)
-      throws InterruptedException, ConfigurationException {
+      throws IOException, InterruptedException, ConfigurationException {
     this(
         name,
         createBackplane(identifier),
         onStop,
+        WorkerStubs.create(
+            Duration.newBuilder().setSeconds(configs.getServer().getGrpcTimeout()).build()),
+        new Random(),
         /* actionCacheFetchService= */ BuildfarmExecutors.getActionCacheFetchServicePool());
+  }
+
+  private static ActionCache createActionCaches(
+      List<AC> acs,
+      Backplane backplane,
+      LoadingCache<String, ? extends Instance> workerStubs,
+      Random rand,
+      ListeningExecutorService service)
+      throws IOException {
+    ActionCache actionCache = null;
+    ActionCache delegate = new NullActionCache();
+    for (AC ac : Lists.reverse(acs)) {
+      actionCache = createActionCache(backplane, ac, delegate, workerStubs, rand, service);
+      delegate = actionCache;
+    }
+    return actionCache;
+  }
+
+  private static ActionCache createGrpcActionCache(AC ac) {
+    Channel channel = createChannel(ac.getTarget());
+    Duration timeout = Durations.fromSeconds(ac.getTimeout());
+    Supplier<ActionCacheFutureStub> stubSupplier = () -> ActionCacheGrpc.newFutureStub(channel);
+    return new StubActionCache(
+        new DeadlineStubSupplier<>(timeout, stubSupplier), ac.getInstanceName(), ac.isReadOnly());
+  }
+
+  private static ActionCache createActionCache(
+      Backplane backplane,
+      AC ac,
+      ActionCache delegate,
+      LoadingCache<String, ? extends Instance> workerStubs,
+      Random rand,
+      ListeningExecutorService service)
+      throws IOException {
+    switch (ac.getType()) {
+      case FILESYSTEM: // unsupported for now. Would represent disk storage on server
+      default:
+        throw new IllegalArgumentException("Invalid ac type specified");
+      case BACKPLANE:
+        return new ShardActionCache(
+            configs.getServer().getCaches().getActionCacheMaxEntries(), backplane, service);
+      case GRPC:
+        // this isn't quite true, we can definitely apply some delegation semantics
+        checkState(delegate == null, "grpc ac cannot delegate");
+        return createGrpcActionCache(ac);
+      case SHARD:
+        return new WorkerShardActionCache(
+            // use this setting now on the ac for Shard
+            ac.getMaxLocalCacheSize(), backplane, workerStubs, rand, service);
+    }
   }
 
   private ServerInstance(
       String name,
       Backplane backplane,
       Runnable onStop,
+      LoadingCache<String, StubInstance> workerStubs,
+      Random rand,
       ListeningExecutorService actionCacheFetchService)
-      throws InterruptedException {
+      throws IOException, InterruptedException {
     this(
         name,
         backplane,
-        new ShardActionCache(
-            configs.getServer().getCaches().getActionCacheMaxEntries(),
-            backplane,
-            actionCacheFetchService),
+        createActionCaches(
+            configs.getServer().getAcs(), backplane, workerStubs, rand, actionCacheFetchService),
         configs.getServer().isRunDispatchedMonitor(),
         configs.getServer().getDispatchedMonitorIntervalSeconds(),
         configs.getServer().isRunOperationQueuer(),
@@ -354,8 +420,8 @@ public class ServerInstance extends NodeInstance {
         configs.getServer().isUseDenyList(),
         configs.getServer().isMergeExecutions(),
         onStop,
-        WorkerStubs.create(
-            Duration.newBuilder().setSeconds(configs.getServer().getGrpcTimeout()).build()),
+        workerStubs,
+        rand,
         actionCacheFetchService,
         configs.getServer().isEnsureOutputsPresent());
   }
@@ -394,6 +460,7 @@ public class ServerInstance extends NodeInstance {
       boolean mergeExecutions,
       Runnable onStop,
       LoadingCache<String, StubInstance> workerStubs,
+      Random rand,
       ListeningExecutorService actionCacheFetchService,
       boolean ensureOutputsPresent) {
     super(
@@ -407,6 +474,7 @@ public class ServerInstance extends NodeInstance {
     this.backplane = backplane;
     this.actionCache = actionCache;
     this.workerStubs = workerStubs;
+    this.rand = rand;
     this.onStop = onStop;
     this.maxEntrySizeBytes = maxEntrySizeBytes;
     this.maxCpu = maxCpu;
@@ -837,9 +905,9 @@ public class ServerInstance extends NodeInstance {
       throwIfUnchecked(e.getCause());
       throw new RuntimeException(e.getCause());
     }
-    if (digest.getSize() == -1) {
+    if (digest.getSize() == POPULATE_SIZE_FOR_HASH) {
       Digest responseDigest = Iterables.getOnlyElement(missingOrPopulated);
-      if (responseDigest.getSizeBytes() == -1) {
+      if (responseDigest.getSizeBytes() == POPULATE_SIZE_FOR_HASH) {
         return false;
       }
       result.mergeFrom(responseDigest);
@@ -917,15 +985,23 @@ public class ServerInstance extends NodeInstance {
     if (workers.isEmpty()) {
       return immediateFuture(nonEmptyDigests);
     }
+    // yup, need to filter and sort these so we know when we're done
+    Set<String> completeHashes =
+        FluentIterable.from(nonEmptyDigests)
+            .filter(digest -> digest.getSizeBytes() == POPULATE_SIZE_FOR_HASH)
+            .transform(Digest::getHash)
+            .toSet();
 
     // Search through all of the workers to decide which CAS blobs are missing.
     SettableFuture<Iterable<Digest>> missingDigestsFuture = SettableFuture.create();
     findMissingBlobsOnWorker(
         UUID.randomUUID().toString(),
         nonEmptyDigests,
+        completeHashes,
         digestFunction,
         workers,
-        ImmutableList.builder(),
+        /* responses= */ ImmutableList.builder(),
+        /* populatedDigests= */ ImmutableList.builder(),
         Iterables.size(nonEmptyDigests),
         Context.current().fixedContextExecutor(directExecutor()),
         missingDigestsFuture,
@@ -1106,9 +1182,11 @@ public class ServerInstance extends NodeInstance {
   private void findMissingBlobsOnWorker(
       String requestId,
       Iterable<Digest> blobDigests,
+      Set<String> completeHashes,
       DigestFunction.Value digestFunction,
       Deque<String> workers,
       ImmutableList.Builder<FindMissingResponseEntry> responses,
+      ImmutableList.Builder<Digest> populatedDigests,
       int originalSize,
       Executor executor,
       SettableFuture<Iterable<Digest>> missingDigestsFuture,
@@ -1123,8 +1201,14 @@ public class ServerInstance extends NodeInstance {
         new FutureCallback<>() {
           @Override
           public void onSuccess(Iterable<Digest> missingDigests) {
+            // filter digests for members of completeHashes
+            // any matching are added to the populatedDigests
+            // any not matching remain as missingDigests
+            missingDigests =
+                filterMissingDigests(missingDigests, completeHashes, populatedDigests::add);
+            // no more missingDigests means our result is set
             if (Iterables.isEmpty(missingDigests) || workers.isEmpty()) {
-              missingDigestsFuture.set(missingDigests);
+              missingDigestsFuture.set(Iterables.concat(populatedDigests.build(), missingDigests));
             } else {
               responses.add(
                   new FindMissingResponseEntry(
@@ -1135,9 +1219,11 @@ public class ServerInstance extends NodeInstance {
               findMissingBlobsOnWorker(
                   requestId,
                   missingDigests,
+                  completeHashes,
                   digestFunction,
                   workers,
                   responses,
+                  populatedDigests,
                   originalSize,
                   executor,
                   missingDigestsFuture,
@@ -1184,9 +1270,11 @@ public class ServerInstance extends NodeInstance {
                 findMissingBlobsOnWorker(
                     requestId,
                     blobDigests,
+                    completeHashes,
                     digestFunction,
                     workers,
                     responses,
+                    populatedDigests,
                     originalSize,
                     executor,
                     missingDigestsFuture,

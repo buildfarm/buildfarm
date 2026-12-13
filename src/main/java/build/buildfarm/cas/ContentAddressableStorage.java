@@ -23,6 +23,7 @@ import build.buildfarm.common.EntryLimitException;
 import build.buildfarm.common.InputStreamFactory;
 import build.buildfarm.common.Write;
 import build.buildfarm.v1test.Digest;
+import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.protobuf.ByteString;
 import com.google.rpc.Code;
@@ -30,7 +31,9 @@ import com.google.rpc.Status;
 import io.grpc.stub.ServerCallStreamObserver;
 import java.time.Duration;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
+import java.util.function.Consumer;
 import lombok.Getter;
 import net.jcip.annotations.ThreadSafe;
 import org.jspecify.annotations.Nullable;
@@ -38,6 +41,7 @@ import org.jspecify.annotations.Nullable;
 @ThreadSafe
 public interface ContentAddressableStorage extends InputStreamFactory {
   long UNLIMITED_ENTRY_SIZE_MAX = -1;
+  long POPULATE_SIZE_FOR_HASH = -1;
 
   Status OK = Status.newBuilder().setCode(Code.OK.getNumber()).build();
 
@@ -124,4 +128,29 @@ public interface ContentAddressableStorage extends InputStreamFactory {
   void put(Blob blob, Runnable onExpiration) throws InterruptedException;
 
   long maxEntrySize();
+
+  /** Clear the members of completeHashes from missingDigests and call onPopulated for each match */
+  static Iterable<build.bazel.remote.execution.v2.Digest> filterMissingDigests(
+      Iterable<build.bazel.remote.execution.v2.Digest> missingDigests,
+      Set<String> completeHashes,
+      Consumer<build.bazel.remote.execution.v2.Digest> onPopulated) {
+    // happy path, most likely
+    if (completeHashes.isEmpty()) {
+      return missingDigests;
+    }
+
+    ImmutableList.Builder<build.bazel.remote.execution.v2.Digest> filteredDigests =
+        ImmutableList.builder();
+    // successive short circuit might be able to avoid some paths through here, but not that
+    // exciting
+    for (build.bazel.remote.execution.v2.Digest digest : missingDigests) {
+      if (digest.getSizeBytes() != POPULATE_SIZE_FOR_HASH
+          && completeHashes.contains(digest.getHash())) {
+        onPopulated.accept(digest);
+      } else {
+        filteredDigests.add(digest);
+      }
+    }
+    return filteredDigests.build();
+  }
 }

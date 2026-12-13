@@ -276,7 +276,8 @@ public class Executor {
       }
     }
     for (Property property : properties) {
-      putInterpolation(interpolations, property.getName(), new Interpolator(property.getValue()));
+      // pool values override these, ensure that we only put if absent
+      interpolations.putIfAbsent(property.getName(), new Interpolator(property.getValue()));
     }
     for (Map.Entry<String, String> interpolation : workerInterpolations.entrySet()) {
       putInterpolation(
