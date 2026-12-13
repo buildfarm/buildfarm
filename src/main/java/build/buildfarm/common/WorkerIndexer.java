@@ -15,6 +15,7 @@
 package build.buildfarm.common;
 
 import io.prometheus.client.Gauge;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -71,6 +72,18 @@ public class WorkerIndexer {
     return results;
   }
 
+  private static boolean isMasterNode(Jedis node) {
+    List<Object> role = node.role();
+    if (role == null || role.isEmpty()) {
+      return false;
+    }
+    Object first = role.get(0);
+    if (first instanceof byte[] bytes) {
+      return "master".equalsIgnoreCase(new String(bytes, StandardCharsets.UTF_8));
+    }
+    return "master".equalsIgnoreCase(String.valueOf(first));
+  }
+
   static void removeWorkerIndexesFromCluster(
       JedisCluster cluster,
       Function<Connection, Jedis> nodeFactory,
@@ -81,6 +94,9 @@ public class WorkerIndexer {
     // That's why we choose to scan each primary node individually.
     for (ConnectionPool pool : cluster.getClusterNodes().values()) {
       try (Jedis node = nodeFactory.apply(pool.getResource())) {
+        if (!isMasterNode(node)) {
+          continue;
+        }
         reindexNode(cluster, node.toString(), node::scan, settings, results);
       }
     }
