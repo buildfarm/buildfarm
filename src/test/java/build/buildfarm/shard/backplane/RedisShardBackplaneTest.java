@@ -657,8 +657,7 @@ public class RedisShardBackplaneTest {
 
     verify(jedis, times(3)).hkeys(workersHash);
     verify(jedis, never()).srem(eq(cleanKey), any(String[].class));
-    verify(jedis, times(1))
-        .srem(configs.getBackplane().getCasPrefix() + ":dirty-0/1", "departed");
+    verify(jedis, times(1)).srem(configs.getBackplane().getCasPrefix() + ":dirty-0/1", "departed");
     verify(jedis, times(1))
         .srem(configs.getBackplane().getCasPrefix() + ":dirty-255/1", "departed");
     verify(jedis, times(1))
@@ -733,8 +732,7 @@ public class RedisShardBackplaneTest {
     UnifiedJedis jedis = mock(UnifiedJedis.class);
     when(mockJedisClusterFactory.get()).thenReturn(jedis);
     when(jedis.hkeys(workersHash))
-        .thenReturn(
-            ImmutableSet.of("active", "departing"), ImmutableSet.of("active", "joined"));
+        .thenReturn(ImmutableSet.of("active", "departing"), ImmutableSet.of("active", "joined"));
     when(jedis.scan(eq("0"), any(ScanParams.class)))
         .thenReturn(new ScanResult<>("0", ImmutableList.of(key)));
     when(jedis.smembers(key)).thenReturn(ImmutableSet.of("departing", "joined"));
