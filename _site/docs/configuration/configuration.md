@@ -89,7 +89,7 @@ worker:
 | clusterId                        | String, _local_               |                 | Buildfarm cluster ID                                                                                                                     |
 | cloudRegion                      | String, _us-east_1_           |                 | Deployment region in the cloud                                                                                                           |
 | gracefulShutdownSeconds          | Integer, 0                    |                 | Time in seconds to allow for connections in flight to finish when shutdown signal is received                                            |
-| pruneInactiveBlobLocations       | boolean, _false_              |                 | Remove workers that are no longer storage workers from a blob's CAS location set when the server reads it                                |
+| pruneInactiveBlobLocations       | boolean, _false_              |                 | Remove workers that are no longer storage workers from a blob's CAS location set when the server reads it, after re-verifying against live storage workers |
 
 
 Example:

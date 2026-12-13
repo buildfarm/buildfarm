@@ -1002,11 +1002,21 @@ public class ServerInstance extends NodeInstance {
     if (!configs.getServer().isPruneInactiveBlobLocations() || workerSet.isEmpty()) {
       return;
     }
-    Set<String> inactiveWorkers = Sets.difference(locationSet, workerSet).immutableCopy();
-    if (inactiveWorkers.isEmpty()) {
+    if (Sets.difference(locationSet, workerSet).isEmpty()) {
       return;
     }
     try {
+      Set<String> liveWorkerSet =
+          backplane.refreshStorageWorkers().stream()
+              .map(w -> w.getEndpoint())
+              .collect(Collectors.toSet());
+      if (liveWorkerSet.isEmpty()) {
+        return;
+      }
+      Set<String> inactiveWorkers = Sets.difference(locationSet, liveWorkerSet).immutableCopy();
+      if (inactiveWorkers.isEmpty()) {
+        return;
+      }
       backplane.adjustBlobLocations(blobDigest, Collections.emptySet(), inactiveWorkers);
     } catch (IOException e) {
       log.log(

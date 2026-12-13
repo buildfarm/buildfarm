@@ -122,7 +122,10 @@ public class RedisShardBackplane implements Backplane {
   private ExecutorService pipelineExecutor = null;
   private @Nullable RedisClient client = null;
 
-  private Deadline storageWorkersDeadline = null;
+  private final Object storageWorkersRefreshLock = new Object();
+  private volatile long storageWorkersFetchStartedSeq = 0;
+  private long storageWorkersFetchCompletedSeq = 0;
+  private volatile @Nullable Deadline storageWorkersDeadline = null;
   private final Map<String, ShardWorker> storageWorkers = new ConcurrentHashMap<>();
   private final Supplier<Set<String>> recentExecuteWorkers;
 
@@ -702,7 +705,22 @@ public class RedisShardBackplane implements Backplane {
   @Override
   public Collection<ShardWorker> getStorageWorkers() throws IOException {
     refreshStorageWorkersIfExpired();
-    return new ArrayList<>(storageWorkers.values());
+    synchronized (storageWorkers) {
+      return new ArrayList<>(storageWorkers.values());
+    }
+  }
+
+  @Override
+  public Collection<ShardWorker> refreshStorageWorkers() throws IOException {
+    long observedSeq = storageWorkersFetchStartedSeq;
+    synchronized (storageWorkersRefreshLock) {
+      if (storageWorkersFetchCompletedSeq <= observedSeq) {
+        fetchAndUpdateStorageWorkers();
+      }
+      synchronized (storageWorkers) {
+        return new ArrayList<>(storageWorkers.values());
+      }
+    }
   }
 
   @Override
@@ -710,26 +728,40 @@ public class RedisShardBackplane implements Backplane {
       throws IOException {
     refreshStorageWorkersIfExpired();
     Map<String, Long> workerAndStartTime = new HashMap<>();
-    workerNames.forEach(
-        worker -> {
-          ShardWorker workerInfo = storageWorkers.get(worker);
-          if (workerInfo != null) {
-            workerAndStartTime.put(
-                worker, MILLISECONDS.toSeconds(workerInfo.getFirstRegisteredAt()));
-          }
-        });
+    synchronized (storageWorkers) {
+      workerNames.forEach(
+          worker -> {
+            ShardWorker workerInfo = storageWorkers.get(worker);
+            if (workerInfo != null) {
+              workerAndStartTime.put(
+                  worker, MILLISECONDS.toSeconds(workerInfo.getFirstRegisteredAt()));
+            }
+          });
+    }
     return workerAndStartTime;
   }
 
-  private synchronized void refreshStorageWorkersIfExpired() throws IOException {
-    if (storageWorkersDeadline == null || storageWorkersDeadline.isExpired()) {
-      synchronized (storageWorkers) {
-        Map<String, ShardWorker> newWorkers = client.call(this::fetchAndExpireStorageWorkers);
-        storageWorkers.clear();
-        storageWorkers.putAll(newWorkers);
+  private void refreshStorageWorkersIfExpired() throws IOException {
+    Deadline deadline = storageWorkersDeadline;
+    if (deadline == null || deadline.isExpired()) {
+      synchronized (storageWorkersRefreshLock) {
+        if (storageWorkersDeadline == null || storageWorkersDeadline.isExpired()) {
+          fetchAndUpdateStorageWorkers();
+        }
       }
-      storageWorkersDeadline = Deadline.after(workerSetMaxAge, SECONDS);
     }
+  }
+
+  private void fetchAndUpdateStorageWorkers() throws IOException {
+    long seq = storageWorkersFetchStartedSeq + 1;
+    storageWorkersFetchStartedSeq = seq;
+    Map<String, ShardWorker> newWorkers = client.call(this::fetchAndExpireStorageWorkers);
+    synchronized (storageWorkers) {
+      storageWorkers.clear();
+      storageWorkers.putAll(newWorkers);
+    }
+    storageWorkersDeadline = Deadline.after(workerSetMaxAge, SECONDS);
+    storageWorkersFetchCompletedSeq = seq;
   }
 
   private CasWorkerMap createCasWorkerMap(UnifiedJedis jedis) {
