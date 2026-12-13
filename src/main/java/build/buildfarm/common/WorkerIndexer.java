@@ -19,7 +19,10 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Function;
 import lombok.extern.java.Log;
+import redis.clients.jedis.Connection;
+import redis.clients.jedis.ConnectionPool;
 import redis.clients.jedis.Jedis;
 import redis.clients.jedis.JedisCluster;
 import redis.clients.jedis.UnifiedJedis;
@@ -61,22 +64,26 @@ public class WorkerIndexer {
     CasIndexResults results = new CasIndexResults();
 
     if (jedis instanceof JedisCluster cluster) {
-      // JedisCluster only supports SCAN commands with MATCH patterns containing hash-tags.
-      // This prevents us from using the cluster's SCAN to traverse all of the CAS.
-      // That's why we choose to scan each of the jedisNode's individually.
-      cluster
-          .getClusterNodes()
-          .values()
-          .forEach(
-              pool -> {
-                try (Jedis node = new Jedis(pool.getResource())) {
-                  reindexNode(cluster, node.toString(), node::scan, settings, results);
-                }
-              });
+      removeWorkerIndexesFromCluster(cluster, Jedis::new, settings, results);
     } else {
       reindexNode(jedis, jedis.toString(), jedis::scan, settings, results);
     }
     return results;
+  }
+
+  static void removeWorkerIndexesFromCluster(
+      JedisCluster cluster,
+      Function<Connection, Jedis> nodeFactory,
+      CasIndexSettings settings,
+      CasIndexResults results) {
+    // JedisCluster only supports SCAN commands with MATCH patterns containing hash-tags.
+    // This prevents us from using the cluster's SCAN to traverse all of the CAS.
+    // That's why we choose to scan each primary node individually.
+    for (ConnectionPool pool : cluster.getClusterNodes().values()) {
+      try (Jedis node = nodeFactory.apply(pool.getResource())) {
+        reindexNode(cluster, node.toString(), node::scan, settings, results);
+      }
+    }
   }
 
   /**
