@@ -179,6 +179,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
@@ -278,6 +279,7 @@ public class ServerInstance extends NodeInstance {
   private Cache<RequestMetadata, Boolean> recentCacheServedExecutions;
 
   private final Writes writes = new Writes(this::writeInstanceSupplier);
+  private final Set<build.buildfarm.v1test.Digest> pruningBlobs = ConcurrentHashMap.newKeySet();
   private final Random rand = new Random();
   private final int maxCpu;
   private final int maxRequeueAttempts;
@@ -1005,6 +1007,9 @@ public class ServerInstance extends NodeInstance {
     if (Sets.difference(locationSet, workerSet).isEmpty()) {
       return;
     }
+    if (!pruningBlobs.add(blobDigest)) {
+      return;
+    }
     try {
       Set<String> liveWorkerSet =
           backplane.refreshStorageWorkers().stream()
@@ -1023,6 +1028,8 @@ public class ServerInstance extends NodeInstance {
           Level.WARNING,
           format("error removing inactive locations for %s", DigestUtil.toString(blobDigest)),
           e);
+    } finally {
+      pruningBlobs.remove(blobDigest);
     }
   }
 
