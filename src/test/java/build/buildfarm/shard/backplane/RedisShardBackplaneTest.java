@@ -598,15 +598,15 @@ public class RedisShardBackplaneTest {
     AtomicInteger fetchCount = new AtomicInteger(0);
     CountDownLatch secondFetchParsed = new CountDownLatch(1);
     Map<String, String> signalingWorkers =
-        new AbstractMap<String, String>() {
+        new AbstractMap<>() {
           @Override
           public Set<Entry<String, String>> entrySet() {
             Set<Entry<String, String>> entries = workers.entrySet();
-            return new AbstractSet<Entry<String, String>>() {
+            return new AbstractSet<>() {
               @Override
               public Iterator<Entry<String, String>> iterator() {
                 Iterator<Entry<String, String>> it = entries.iterator();
-                return new Iterator<Entry<String, String>>() {
+                return new Iterator<>() {
                   @Override
                   public boolean hasNext() {
                     boolean has = it.hasNext();
@@ -653,7 +653,7 @@ public class RedisShardBackplaneTest {
       for (int i = 0; i < readerThreads; i++) {
         int delayMicros = i * 150;
         Set<String> hookSet =
-            new AbstractSet<String>() {
+            new AbstractSet<>() {
               @Override
               public Iterator<String> iterator() {
                 return allEndpoints.iterator();
