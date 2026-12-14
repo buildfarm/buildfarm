@@ -16,7 +16,9 @@ package build.buildfarm.common.config;
 
 import build.bazel.remote.execution.v2.Platform;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import lombok.Data;
 
 @Data
@@ -29,6 +31,20 @@ public class Queue {
   private String name;
   private boolean allowUnmatched = true;
   private List<Property> properties = new ArrayList<>();
+  private EnqueueMatch enqueueMatch = new EnqueueMatch();
+
+  @Data
+  public static class EnqueueMatch {
+    private Map<String, String> requestMetadata = new LinkedHashMap<>();
+    private List<PlatformPropertyMatch> platformProperties = new ArrayList<>();
+  }
+
+  @Data
+  public static class PlatformPropertyMatch {
+    private String name;
+    private String equals;
+    private boolean nonEmpty;
+  }
 
   public Platform getPlatform() {
     Platform.Builder platformBuilder = Platform.newBuilder();
