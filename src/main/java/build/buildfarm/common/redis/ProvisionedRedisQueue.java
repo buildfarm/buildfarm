@@ -24,7 +24,9 @@ import com.google.protobuf.Message;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
+import java.util.function.BiFunction;
 
 /**
  * @class ProvisionedRedisQueue
@@ -74,6 +76,8 @@ public class ProvisionedRedisQueue<E extends Message> {
    * @details The provisions are filtered by wildcard.
    */
   private final FilteredProvisions provisions;
+
+  private final BiFunction<SetMultimap<String, String>, E, Optional<String>> enqueueMismatch;
 
   /**
    * @field queue
@@ -147,10 +151,33 @@ public class ProvisionedRedisQueue<E extends Message> {
       List<String> hashtags,
       SetMultimap<String, String> filterProvisions,
       boolean allowUserUnmatched) {
+    this(
+        name,
+        queueDecorator,
+        hashtags,
+        filterProvisions,
+        allowUserUnmatched,
+        (properties, entry) -> Optional.empty());
+  }
+
+  public ProvisionedRedisQueue(
+      String name,
+      QueueDecorator<E> queueDecorator,
+      List<String> hashtags,
+      SetMultimap<String, String> filterProvisions,
+      boolean allowUserUnmatched,
+      BiFunction<SetMultimap<String, String>, E, Optional<String>> enqueueMismatch) {
     this.queue = new BalancedRedisQueue(name, hashtags, queueDecorator);
     isFullyWildcard = filterProvisions.containsKey(WILDCARD_VALUE);
     provisions = filterProvisionsByWildcard(filterProvisions, isFullyWildcard);
     this.allowUserUnmatched = allowUserUnmatched;
+    this.enqueueMismatch = enqueueMismatch;
+  }
+
+  public Optional<String> enqueueMismatch(SetMultimap<String, String> properties, E entry) {
+    return properties.containsKey(ExecutionProperties.CHOOSE_QUEUE)
+        ? Optional.empty()
+        : enqueueMismatch.apply(properties, entry);
   }
 
   public boolean isExhausted(Set<String> exhausted) {
