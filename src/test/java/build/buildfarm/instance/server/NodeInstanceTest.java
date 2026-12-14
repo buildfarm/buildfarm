@@ -1219,8 +1219,8 @@ public class NodeInstanceTest {
                 build.bazel.remote.execution.v2.ChunkingFunction.Value.REP_MAX_CDC))
         .isEqualTo(512 * 1024L);
     assertThat(
-             instance.getMinimumBlobSize(
-                 build.bazel.remote.execution.v2.ChunkingFunction.Value.FAST_CDC_2020))
-         .isEqualTo(2 * 1024 * 1024L);
+            instance.getMinimumBlobSize(
+                build.bazel.remote.execution.v2.ChunkingFunction.Value.FAST_CDC_2020))
+        .isEqualTo(2 * 1024 * 1024L);
   }
 }
