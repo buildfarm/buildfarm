@@ -117,6 +117,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.StreamSupport;
@@ -1447,6 +1448,64 @@ public class ServerInstanceTest {
             .get();
 
     assertThat(result).containsExactly(blobA, blobB, sharedBlob);
+  }
+
+  @Test
+  public void findMissingBlobsPreservesPopulatedDigestsWhenLastWorkerFails() throws Exception {
+    Digest populatedBlob =
+        DigestUtil.toDigest(DIGEST_UTIL.compute(ByteString.copyFromUtf8("populatedBlob")));
+    Digest populatedQuery = populatedBlob.toBuilder().setSizeBytes(-1).build();
+    Digest missingUnknownQuery =
+        DigestUtil.toDigest(DIGEST_UTIL.compute(ByteString.copyFromUtf8("missingUnknown")))
+            .toBuilder()
+            .setSizeBytes(-1)
+            .build();
+    Digest missingKnownQuery =
+        DigestUtil.toDigest(DIGEST_UTIL.compute(ByteString.copyFromUtf8("missingKnown")));
+
+    Map<String, Long> firstWorkerBlobs =
+        ImmutableMap.of(populatedBlob.getHash(), populatedBlob.getSizeBytes());
+    AtomicInteger workerCalls = new AtomicInteger();
+    // Whichever worker is queried first populates populatedBlob; the last worker fails with
+    // UNAVAILABLE regardless of random worker shuffle order.
+    Answer<ListenableFuture<Iterable<Digest>>> orderedBehavior =
+        invocation -> {
+          if (workerCalls.incrementAndGet() == 1) {
+            Iterable<Digest> digests = invocation.getArgument(0);
+            return immediateFuture(
+                StreamSupport.stream(digests.spliterator(), false)
+                    .map(digest -> findMissingWithUnknown(digest, firstWorkerBlobs))
+                    .filter(notNull())
+                    .collect(Collectors.toList()));
+          }
+          return Futures.immediateFailedFuture(Status.UNAVAILABLE.asException());
+        };
+
+    StubInstance worker1 = mock(StubInstance.class);
+    StubInstance worker2 = mock(StubInstance.class);
+    doAnswer(orderedBehavior)
+        .when(worker1)
+        .findMissingBlobs(
+            any(Iterable.class), any(DigestFunction.Value.class), any(RequestMetadata.class));
+    doAnswer(orderedBehavior)
+        .when(worker2)
+        .findMissingBlobs(
+            any(Iterable.class), any(DigestFunction.Value.class), any(RequestMetadata.class));
+
+    when(mockInstanceLoader.load(eq("worker1"))).thenReturn(worker1);
+    when(mockInstanceLoader.load(eq("worker2"))).thenReturn(worker2);
+    when(mockBackplane.getStorageWorkers()).thenReturn(shardWorkers("worker1", "worker2"));
+
+    Iterable<Digest> result =
+        instance
+            .findMissingBlobs(
+                ImmutableList.of(populatedQuery, missingUnknownQuery, missingKnownQuery),
+                DIGEST_UTIL.getDigestFunction(),
+                RequestMetadata.getDefaultInstance())
+            .get();
+
+    assertThat(workerCalls.get()).isEqualTo(2);
+    assertThat(result).containsExactly(populatedBlob, missingUnknownQuery, missingKnownQuery);
   }
 
   @Test

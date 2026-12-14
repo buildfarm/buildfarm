@@ -1230,7 +1230,7 @@ public class ServerInstance extends NodeInstance {
 
             if (!missingDigestsFuture.isDone()) {
               if (workers.isEmpty()) {
-                missingDigestsFuture.set(blobDigests);
+                missingDigestsFuture.set(Iterables.concat(populatedDigests.build(), blobDigests));
               } else {
                 findMissingBlobsOnWorker(
                     requestId,
