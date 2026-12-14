@@ -15,19 +15,23 @@
 package build.buildfarm.shard.backplane;
 
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
+import build.bazel.remote.execution.v2.Platform;
 import build.bazel.remote.execution.v2.RequestMetadata;
 import build.buildfarm.common.DigestUtil;
 import build.buildfarm.common.DigestUtil.HashFunction;
 import build.buildfarm.common.config.BuildfarmConfigs;
+import build.buildfarm.common.config.Property;
 import build.buildfarm.common.config.Queue;
 import build.buildfarm.common.redis.BalancedRedisQueue;
 import build.buildfarm.common.redis.BalancedRedisQueue.BalancedQueueEntry;
@@ -51,6 +55,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.longrunning.Operation;
 import com.google.protobuf.ByteString;
+import io.grpc.Status;
 import java.io.IOException;
 import java.time.Instant;
 import java.util.List;
@@ -188,6 +193,8 @@ public class RedisShardBackplaneTest {
     DistributedState state = new DistributedState();
     state.dispatchedExecutions = mock(RedisHashMap.class);
     state.executionQueue = mock(ExecutionQueue.class);
+    @SuppressWarnings("unchecked")
+    BalancedRedisQueue<QueueEntry> queue = mock(BalancedRedisQueue.class);
     RedisShardBackplane backplane = createBackplane("requeue-operation-test");
     backplane.start(client, state, "startTime/test:0000", name -> {});
     final String opName = "op";
@@ -195,20 +202,108 @@ public class RedisShardBackplaneTest {
         QueueEntry.newBuilder()
             .setExecuteEntry(ExecuteEntry.newBuilder().setOperationName(opName).build())
             .build();
+    when(state.executionQueue.selectQueueForEnqueue(queueEntry)).thenReturn(queue);
     backplane.requeueDispatchedExecution(queueEntry);
 
     verify(state.dispatchedExecutions, times(1)).remove(jedis, opName);
     verifyNoMoreInteractions(state.dispatchedExecutions);
-    verify(state.executionQueue, times(1))
-        .push(
-            jedis,
-            queueEntry.getPlatform().getPropertiesList(),
-            queueEntry,
-            queueEntry.getExecuteEntry().getExecutionPolicy().getPriority());
+    verify(state.executionQueue).selectQueueForEnqueue(queueEntry);
+    verify(queue)
+        .offer(jedis, queueEntry, queueEntry.getExecuteEntry().getExecutionPolicy().getPriority());
     verifyNoMoreInteractions(state.executionQueue);
     OperationChange opChange = verifyChangePublished(backplane.executionChannel(opName), jedis);
     assertThat(opChange.hasReset()).isTrue();
     assertThat(opChange.getReset().getOperation().getName()).isEqualTo(opName);
+  }
+
+  private static Queue compileQueue() {
+    Queue queue = new Queue();
+    queue.setName("compile");
+    Property architecture = new Property();
+    architecture.setName("cpu-architecture");
+    architecture.setValue("x86_64");
+    queue.setProperties(List.of(architecture));
+    queue.getEnqueueMatch().setRequestMetadata(Map.of("actionMnemonic", "CppCompile"));
+    Queue.PlatformPropertyMatch compiler = new Queue.PlatformPropertyMatch();
+    compiler.setName("compiler");
+    compiler.setEquals("clang");
+    Queue.PlatformPropertyMatch workerKey = new Queue.PlatformPropertyMatch();
+    workerKey.setName("persistentWorkerKey");
+    workerKey.setNonEmpty(true);
+    queue.getEnqueueMatch().setPlatformProperties(List.of(compiler, workerKey));
+    return queue;
+  }
+
+  private static Platform.Property platformProperty(String name, String value) {
+    return Platform.Property.newBuilder().setName(name).setValue(value).build();
+  }
+
+  private static QueueEntry compileEntry() {
+    return QueueEntry.newBuilder()
+        .setExecuteEntry(
+            ExecuteEntry.newBuilder()
+                .setOperationName("op")
+                .setRequestMetadata(RequestMetadata.newBuilder().setActionMnemonic("CppCompile")))
+        .setPlatform(
+            Platform.newBuilder()
+                .addProperties(platformProperty("cpu-architecture", "x86_64"))
+                .addProperties(platformProperty("compiler", "clang"))
+                .addProperties(platformProperty("persistentWorkerKey", "tool-version")))
+        .build();
+  }
+
+  @Test
+  public void enqueueMatchesAllConditionsBeforeFallingBackToNextQueue() throws IOException {
+    Queue compile = compileQueue();
+    Queue fallback = new Queue();
+    fallback.setName("default");
+    configs.getBackplane().setPriorityQueue(false);
+    configs.getBackplane().setQueues(new Queue[] {compile, fallback});
+    ExecutionQueue queues =
+        DistributedStateCreator.create(mock(UnifiedJedis.class), ShardCodec.DEFAULT_CODEC)
+            .executionQueue;
+    QueueEntry entry = compileEntry();
+    assertThat(queues.selectQueueForEnqueue(entry).getName()).isEqualTo("compile");
+    assertThat(
+            queues.selectQueueForEnqueue(entry.toBuilder().clearExecuteEntry().build()).getName())
+        .isEqualTo("default");
+    QueueEntry.Builder request = entry.toBuilder();
+    request.getPlatformBuilder().setProperties(0, platformProperty("cpu-architecture", "arm64"));
+    assertThat(queues.selectQueueForEnqueue(request.build()).getName()).isEqualTo("default");
+    request.getPlatformBuilder().setProperties(0, platformProperty("cpu-architecture", "x86_64"));
+    request.getPlatformBuilder().setProperties(1, platformProperty("compiler", "gcc"));
+    assertThat(queues.selectQueueForEnqueue(request.build()).getName()).isEqualTo("default");
+    request.getPlatformBuilder().setProperties(1, platformProperty("compiler", "clang"));
+    request.getPlatformBuilder().setProperties(2, platformProperty("persistentWorkerKey", ""));
+    assertThat(queues.selectQueueForEnqueue(request.build()).getName()).isEqualTo("default");
+
+    request.clearExecuteEntry();
+    request
+        .getPlatformBuilder()
+        .clearProperties()
+        .addProperties(platformProperty("choose-queue", "compile"));
+    assertThat(queues.selectQueueForEnqueue(request.build()).getName()).isEqualTo("compile");
+  }
+
+  @Test
+  public void noEnqueueMatchReportsFailedConditionBeforeUpdatingExecution() throws IOException {
+    configs.getBackplane().setQueues(new Queue[] {compileQueue()});
+    UnifiedJedis jedis = mock(UnifiedJedis.class);
+    DistributedState state = DistributedStateCreator.create(jedis, ShardCodec.DEFAULT_CODEC);
+    state.executions = mock(Executions.class);
+    state.dispatchedExecutions = mock(RedisHashMap.class);
+    RedisShardBackplane backplane = createBackplane("enqueue-no-match");
+    backplane.start(new RedisClient(jedis), state, "startTime/test:0000", name -> {});
+    QueueEntry.Builder request = compileEntry().toBuilder();
+    request.getExecuteEntryBuilder().clearRequestMetadata();
+    QueueEntry entry = request.build();
+    Operation operation =
+        Operation.newBuilder().setName(entry.getExecuteEntry().getOperationName()).build();
+
+    IOException error = assertThrows(IOException.class, () -> backplane.queue(entry, operation));
+    assertThat(Status.fromThrowable(error).getCode()).isEqualTo(Status.Code.FAILED_PRECONDITION);
+    assertThat(error).hasMessageThat().contains("requestMetadata.actionMnemonic did not match");
+    verifyNoInteractions(state.executions, state.dispatchedExecutions);
   }
 
   @Test

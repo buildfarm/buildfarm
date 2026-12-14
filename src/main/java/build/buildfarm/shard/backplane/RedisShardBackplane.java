@@ -38,6 +38,7 @@ import build.buildfarm.common.Watcher;
 import build.buildfarm.common.WorkerIndexer;
 import build.buildfarm.common.config.BuildfarmConfigs;
 import build.buildfarm.common.function.InterruptingRunnable;
+import build.buildfarm.common.redis.BalancedRedisQueue;
 import build.buildfarm.common.redis.BalancedRedisQueue.BalancedQueueEntry;
 import build.buildfarm.common.redis.Codec;
 import build.buildfarm.common.redis.RedisClient;
@@ -941,13 +942,17 @@ public class RedisShardBackplane implements Backplane {
   private void queue(
       UnifiedJedis jedis,
       String executionName,
-      List<Platform.Property> provisions,
-      QueueEntry queueEntry,
-      int priority) {
+      BalancedRedisQueue<QueueEntry> queue,
+      QueueEntry queueEntry) {
     if (state.dispatchedExecutions.remove(jedis, executionName)) {
       log.log(Level.WARNING, format("removed dispatched execution %s", executionName));
     }
-    state.executionQueue.push(jedis, provisions, queueEntry, priority);
+    offer(jedis, queue, queueEntry);
+  }
+
+  private static void offer(
+      UnifiedJedis jedis, BalancedRedisQueue<QueueEntry> queue, QueueEntry queueEntry) {
+    queue.offer(jedis, queueEntry, queueEntry.getExecuteEntry().getExecutionPolicy().getPriority());
   }
 
   @SuppressWarnings("ConstantConditions")
@@ -955,16 +960,11 @@ public class RedisShardBackplane implements Backplane {
   public void queue(QueueEntry queueEntry, Operation operation) throws IOException {
     String executionName = operation.getName();
     Operation publishOperation = onPublish.apply(operation);
-    int priority = queueEntry.getExecuteEntry().getExecutionPolicy().getPriority();
+    BalancedRedisQueue<QueueEntry> queue = state.executionQueue.selectQueueForEnqueue(queueEntry);
     client.run(
         jedis -> {
           state.executions.insert(jedis, executionName, operation);
-          queue(
-              jedis,
-              operation.getName(),
-              queueEntry.getPlatform().getPropertiesList(),
-              queueEntry,
-              priority);
+          queue(jedis, executionName, queue, queueEntry);
           publishReset(jedis, publishOperation);
         });
   }
@@ -1122,7 +1122,7 @@ public class RedisShardBackplane implements Backplane {
     String executionName = queueEntry.getExecuteEntry().getOperationName();
     DispatchedOperation o =
         DispatchedOperation.newBuilder().setQueueEntry(queueEntry).setRequeueAt(0).build();
-    client.run(
+    client.call(
         jedis -> {
           if (isBlocklisted(jedis, queueEntry.getExecuteEntry().getRequestMetadata())) {
             pollExecution(jedis, executionName, o); // complete our lease to error operation
@@ -1130,12 +1130,17 @@ public class RedisShardBackplane implements Backplane {
             Operation operation = getExecution(jedis, executionName);
             boolean requeue =
                 operation != null && !operation.getDone(); // operation removed or completed somehow
-            if (state.dispatchedExecutions.remove(jedis, executionName) && requeue) {
-              int priority = queueEntry.getExecuteEntry().getExecutionPolicy().getPriority();
-              state.executionQueue.push(
-                  jedis, queueEntry.getPlatform().getPropertiesList(), queueEntry, priority);
+            if (requeue) {
+              BalancedRedisQueue<QueueEntry> queue =
+                  state.executionQueue.selectQueueForEnqueue(queueEntry);
+              if (state.dispatchedExecutions.remove(jedis, executionName)) {
+                offer(jedis, queue, queueEntry);
+              }
+            } else {
+              state.dispatchedExecutions.remove(jedis, executionName);
             }
           }
+          return null;
         });
   }
 
@@ -1216,15 +1221,10 @@ public class RedisShardBackplane implements Backplane {
   public void requeueDispatchedExecution(QueueEntry queueEntry) throws IOException {
     String executionName = queueEntry.getExecuteEntry().getOperationName();
     Operation publishOperation = keepaliveExecution(executionName);
-    int priority = queueEntry.getExecuteEntry().getExecutionPolicy().getPriority();
+    BalancedRedisQueue<QueueEntry> queue = state.executionQueue.selectQueueForEnqueue(queueEntry);
     client.run(
         jedis -> {
-          queue(
-              jedis,
-              executionName,
-              queueEntry.getPlatform().getPropertiesList(),
-              queueEntry,
-              priority);
+          queue(jedis, executionName, queue, queueEntry);
           publishReset(jedis, publishOperation);
         });
   }

@@ -31,6 +31,8 @@ import build.buildfarm.worker.resources.LocalResourceSet;
 import build.buildfarm.worker.resources.LocalResourceSetUtils;
 import com.google.common.collect.LinkedHashMultimap;
 import com.google.common.collect.SetMultimap;
+import io.grpc.Status;
+import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -216,17 +218,30 @@ public class ExecutionQueue {
     return queue.getName();
   }
 
-  /**
-   * @brief Push a value onto the queue.
-   * @details Adds the value into one of the internal backend redis queues.
-   * @param jedis Jedis cluster client.
-   * @param provisions Provisions used to select an eligible queue.
-   * @param val The value to push onto the queue.
-   */
-  public void push(
-      UnifiedJedis jedis, List<Platform.Property> provisions, QueueEntry val, int priority) {
-    BalancedRedisQueue<QueueEntry> queue = chooseEligibleQueue(provisions);
-    queue.offer(jedis, val, (double) priority);
+  BalancedRedisQueue<QueueEntry> selectQueueForEnqueue(QueueEntry entry) throws IOException {
+    SetMultimap<String, String> properties = toMultimap(entry.getPlatform().getPropertiesList());
+    for (ProvisionedRedisQueue<QueueEntry> queue : queues) {
+      if (queue.isEligible(properties) && queue.enqueueMismatch(properties, entry).isEmpty()) {
+        return queue.queue();
+      }
+    }
+
+    StringBuilder message = new StringBuilder(noEligibleQueueMessage(properties));
+    for (ProvisionedRedisQueue<QueueEntry> queue : queues) {
+      if (queue.isEligible(properties)) {
+        queue
+            .enqueueMismatch(properties, entry)
+            .ifPresent(
+                reason ->
+                    message
+                        .append(queue.queue().getName())
+                        .append(": ")
+                        .append(reason)
+                        .append('\n'));
+      }
+    }
+    throw new IOException(
+        Status.FAILED_PRECONDITION.withDescription(message.toString()).asException());
   }
 
   public ExecutionQueueEntry take(
@@ -420,22 +435,23 @@ public class ExecutionQueue {
    * @return no return.
    */
   private void throwNoEligibleQueueException(List<Platform.Property> provisions) {
+    throw new RuntimeException(noEligibleQueueMessage(toMultimap(provisions)));
+  }
+
+  private String noEligibleQueueMessage(SetMultimap<String, String> properties) {
     // At this point, we were unable to match an action to an eligible queue.
     // We will build an error explaining why the matching failed. This will help user's properly
     // configure their queue or adjust the execution_properties of their actions.
     StringBuilder eligibilityResults =
         new StringBuilder("Below are the eligibility results for each provisioned queue:\n");
     for (ProvisionedRedisQueue provisionedQueue : queues) {
-      eligibilityResults.append(provisionedQueue.explainEligibility(toMultimap(provisions)));
+      eligibilityResults.append(provisionedQueue.explainEligibility(properties));
     }
 
-    throw new RuntimeException(
-        "There are no eligible queues for the provided execution requirements. One solution to is"
-            + " to configure a provision queue with no requirements which would be eligible to all"
-            + " operations. See"
-            + " https://buildfarm.github.io/buildfarm/docs/architecture/queues/"
-            + " for details. "
-            + eligibilityResults);
+    return "There are no eligible queues for the provided execution requirements. See"
+        + " https://buildfarm.github.io/buildfarm/docs/architecture/queues/"
+        + " for details. "
+        + eligibilityResults;
   }
 
   /**

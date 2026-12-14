@@ -92,6 +92,32 @@ public class BuildfarmConfigsTest {
   }
 
   @Test
+  public void loadConfigs_readsEnqueueMatch() throws IOException {
+    Path configFile = tempDir.resolve("queues.yaml");
+    Files.writeString(
+        configFile,
+        """
+        backplane:
+          queues:
+            - name: compile
+              enqueueMatch:
+                requestMetadata:
+                  actionMnemonic: CppCompile
+                platformProperties:
+                  - name: compiler
+                    equals: clang
+                  - name: persistentWorkerKey
+                    nonEmpty: true
+        """);
+
+    Queue.EnqueueMatch match =
+        BuildfarmConfigs.loadConfigs(configFile).getBackplane().getQueues()[0].getEnqueueMatch();
+    assertEquals("CppCompile", match.getRequestMetadata().get("actionMnemonic"));
+    assertEquals("clang", match.getPlatformProperties().get(0).getEquals());
+    assertEquals(true, match.getPlatformProperties().get(1).isNonEmpty());
+  }
+
+  @Test
   public void validateCasStorageSizeConfig_bothSet_throws() {
     Cas cas = new Cas();
     cas.setMaxSizeBytes(1000);

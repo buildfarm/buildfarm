@@ -27,7 +27,7 @@ This will ensure the expected behavior for the paradigm in which all work is put
 ###  Matching Algorithm
 The matching algorithm is performed by the operation queue when the server or worker is requesting to push or pop elements, respectively.
 The matching algorithm is designed to find the appropriate queue to perform these actions on.
-On the scheduler side, the action's platform properties are used for matching.
+On the scheduler side, the action's platform properties and any configured enqueue filters are used for matching.
 On the worker side, the `dequeue_match_settings` are used.
 ![Operation Queue Matching]({{site.url}}{{site.baseurl}}/assets/images/Operation-Queue-Matching1.png)
 
@@ -54,6 +54,31 @@ There are special predefined execution property names which resolve to dynamic c
 `Worker`: The worker's `publicName`
 `min-cores`: Less than or equal to the `executeStageWidth`
 `process-wrapper`: The set of named `process-wrappers` present in configuration
+
+### Enqueue filters
+
+Add `enqueueMatch` to a provisioned queue to route actions by request metadata or additional platform property conditions.
+On initial enqueue and requeue, the scheduler selects the first configured queue whose provisions and enqueue filters all match.
+Workers select queues using their configured provisions.
+An action that specifies [`choose-queue`](../../execution/execution_properties/#choose-queue) goes directly to the selected queue.
+
+- `requestMetadata` accepts top-level string fields of REAPI `RequestMetadata` by their JSON names, such as `actionMnemonic` and `targetId`. The client must send the field with the exact configured value.
+- Each `platformProperties` filter takes a property `name` and either `equals` for an exact string match or `nonEmpty: true` to require a nonempty value. Queue provisions still apply to action properties. Use `allowUnmatched: true` when actions may supply properties beyond those covered by the queue's provisions.
+
+This example sends C++ compile actions with `compiler: clang` to a dedicated queue and sends other actions to the general queue.
+
+```yaml
+backplane:
+  queues:
+    - name: clang-compile
+      enqueueMatch:
+        requestMetadata:
+          actionMnemonic: CppCompile
+        platformProperties:
+          - name: compiler
+            equals: clang
+    - name: general
+```
 
 ### Server Example
 

@@ -272,6 +272,7 @@ backplane:
 | name           | String                        | Name of the execution queue (ex: cpu, gpu)                                                                |
 | allowUnmatched | boolean, _true_               |                                                                                                           |
 | properties     | List of name/value pairs      | Any specification of min/max-cores will be allowed to support CPU controls and worker resource delegation |
+| enqueueMatch   | Optional mapping              | [Enqueue filters](../../architecture/queues/#enqueue-filters) for request metadata and platform properties |
 
 Example:
 
