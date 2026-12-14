@@ -15,6 +15,7 @@
 package build.buildfarm.shard.backplane;
 
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.eq;
@@ -53,13 +54,27 @@ import com.google.longrunning.Operation;
 import com.google.protobuf.ByteString;
 import java.io.IOException;
 import java.time.Instant;
+import java.util.AbstractMap;
+import java.util.AbstractSet;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.LockSupport;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 import org.junit.Before;
 import org.junit.Ignore;
 import org.junit.Test;
@@ -70,6 +85,7 @@ import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 import redis.clients.jedis.AbstractPipeline;
 import redis.clients.jedis.UnifiedJedis;
+import redis.clients.jedis.exceptions.JedisConnectionException;
 
 @RunWith(JUnit4.class)
 public class RedisShardBackplaneTest {
@@ -501,5 +517,360 @@ public class RedisShardBackplaneTest {
             "",
             ShardCodec.DEFAULT_CODEC.worker().print(shardWorker));
     verify(jedis, times(1)).publish(anyString(), anyString());
+  }
+
+  private static Map<String, String> activeStorageWorkersJson(int count) throws IOException {
+    long now = System.currentTimeMillis();
+    Map<String, String> workers = new HashMap<>(count);
+    for (int i = 0; i < count; i++) {
+      String endpoint = "worker-" + i;
+      ShardWorker worker =
+          ShardWorker.newBuilder()
+              .setEndpoint(endpoint)
+              .setExpireAt(now + 60_000L)
+              .setFirstRegisteredAt(1685292624000L)
+              .build();
+      workers.put(endpoint, ShardCodec.DEFAULT_CODEC.worker().print(worker));
+    }
+    return workers;
+  }
+
+  @Test
+  public void storageWorkersRefreshDoesNotBlockOtherSynchronizedBackplaneMethods()
+      throws Exception {
+    String storageWorkerKey = configs.getBackplane().getWorkersHashName() + "_storage";
+    UnifiedJedis jedis = mock(UnifiedJedis.class);
+    when(mockJedisClusterFactory.get()).thenReturn(jedis);
+
+    CountDownLatch fetchStarted = new CountDownLatch(1);
+    CountDownLatch releaseFetch = new CountDownLatch(1);
+    Map<String, String> workers = activeStorageWorkersJson(2);
+    when(jedis.hgetAll(storageWorkerKey))
+        .thenAnswer(
+            invocation -> {
+              fetchStarted.countDown();
+              assertThat(releaseFetch.await(5, TimeUnit.SECONDS)).isTrue();
+              return workers;
+            });
+
+    RedisShardBackplane backplane = createBackplane("refresh-does-not-block-backplane-test");
+    backplane.start("refreshLock/test:0000", name -> {});
+
+    ExecutorService executor = Executors.newFixedThreadPool(2);
+    try {
+      Future<Collection<ShardWorker>> refreshFuture = executor.submit(backplane::getStorageWorkers);
+      assertThat(fetchStarted.await(5, TimeUnit.SECONDS)).isTrue();
+
+      CountDownLatch stopCompleted = new CountDownLatch(1);
+      Future<?> stopFuture =
+          executor.submit(
+              () -> {
+                try {
+                  backplane.stop();
+                  stopCompleted.countDown();
+                } catch (InterruptedException e) {
+                  Thread.currentThread().interrupt();
+                  throw new RuntimeException(e);
+                }
+              });
+
+      boolean stoppedDuringFetch = stopCompleted.await(1, TimeUnit.SECONDS);
+      releaseFetch.countDown();
+      refreshFuture.get(5, TimeUnit.SECONDS);
+      stopFuture.get(5, TimeUnit.SECONDS);
+
+      assertThat(stoppedDuringFetch).isTrue();
+    } finally {
+      releaseFetch.countDown();
+      executor.shutdownNow();
+    }
+  }
+
+  @Test
+  public void getWorkersStartTimeDoesNotObservePartialStateDuringRefresh() throws Exception {
+    String storageWorkerKey = configs.getBackplane().getWorkersHashName() + "_storage";
+    UnifiedJedis jedis = mock(UnifiedJedis.class);
+    when(mockJedisClusterFactory.get()).thenReturn(jedis);
+
+    int workerCount = 5000;
+    Map<String, String> workers = activeStorageWorkersJson(workerCount);
+    List<String> allEndpoints = ImmutableList.copyOf(workers.keySet());
+    AtomicInteger fetchCount = new AtomicInteger(0);
+    CountDownLatch secondFetchParsed = new CountDownLatch(1);
+    Map<String, String> signalingWorkers =
+        new AbstractMap<>() {
+          @Override
+          public Set<Entry<String, String>> entrySet() {
+            Set<Entry<String, String>> entries = workers.entrySet();
+            return new AbstractSet<>() {
+              @Override
+              public Iterator<Entry<String, String>> iterator() {
+                Iterator<Entry<String, String>> it = entries.iterator();
+                return new Iterator<>() {
+                  @Override
+                  public boolean hasNext() {
+                    boolean has = it.hasNext();
+                    if (!has) {
+                      secondFetchParsed.countDown();
+                    }
+                    return has;
+                  }
+
+                  @Override
+                  public Entry<String, String> next() {
+                    return it.next();
+                  }
+                };
+              }
+
+              @Override
+              public int size() {
+                return entries.size();
+              }
+            };
+          }
+        };
+    when(jedis.hgetAll(storageWorkerKey))
+        .thenAnswer(
+            invocation -> {
+              if (fetchCount.incrementAndGet() >= 2) {
+                return signalingWorkers;
+              }
+              return workers;
+            });
+
+    RedisShardBackplane backplane = createBackplane("consistent-storage-workers-read-test");
+    backplane.start("consistentRead/test:0000", name -> {});
+
+    assertThat(backplane.getStorageWorkers()).hasSize(workerCount);
+    Thread.sleep(2900);
+
+    int readerThreads = 4;
+    CountDownLatch readersInsideLoop = new CountDownLatch(readerThreads);
+    ExecutorService executor = Executors.newFixedThreadPool(readerThreads + 1);
+    try {
+      List<Future<Map<String, Long>>> readerFutures = new ArrayList<>();
+      for (int i = 0; i < readerThreads; i++) {
+        int delayMicros = i * 150;
+        Set<String> hookSet =
+            new AbstractSet<>() {
+              @Override
+              public Iterator<String> iterator() {
+                return allEndpoints.iterator();
+              }
+
+              @Override
+              public int size() {
+                return allEndpoints.size();
+              }
+
+              @Override
+              public void forEach(Consumer<? super String> action) {
+                readersInsideLoop.countDown();
+                try {
+                  secondFetchParsed.await(5, TimeUnit.SECONDS);
+                  if (delayMicros > 0) {
+                    LockSupport.parkNanos(delayMicros * 1000L);
+                  }
+                } catch (InterruptedException e) {
+                  Thread.currentThread().interrupt();
+                  throw new RuntimeException(e);
+                }
+                for (String endpoint : allEndpoints) {
+                  action.accept(endpoint);
+                }
+              }
+            };
+        readerFutures.add(executor.submit(() -> backplane.getWorkersStartTimeInEpochSecs(hookSet)));
+      }
+
+      assertThat(readersInsideLoop.await(5, TimeUnit.SECONDS)).isTrue();
+      // Wait past the 3s workerSetMaxAge deadline so the refresher executes clear()+putAll().
+      Thread.sleep(200);
+      Future<Collection<ShardWorker>> refresherFuture =
+          executor.submit(backplane::getStorageWorkers);
+
+      Collection<ShardWorker> refreshed = refresherFuture.get(5, TimeUnit.SECONDS);
+      assertThat(refreshed).hasSize(workerCount);
+
+      int minSizeSeen = workerCount;
+      for (Future<Map<String, Long>> future : readerFutures) {
+        minSizeSeen = Math.min(minSizeSeen, future.get(5, TimeUnit.SECONDS).size());
+      }
+      assertThat(minSizeSeen).isEqualTo(workerCount);
+    } finally {
+      secondFetchParsed.countDown();
+      executor.shutdownNow();
+    }
+  }
+
+  @Test
+  public void concurrentGetStorageWorkersCoalescesExpiredRefresh() throws Exception {
+    String storageWorkerKey = configs.getBackplane().getWorkersHashName() + "_storage";
+    UnifiedJedis jedis = mock(UnifiedJedis.class);
+    when(mockJedisClusterFactory.get()).thenReturn(jedis);
+
+    CountDownLatch fetchStarted = new CountDownLatch(1);
+    CountDownLatch releaseFetch = new CountDownLatch(1);
+    Map<String, String> workers = activeStorageWorkersJson(2);
+    when(jedis.hgetAll(storageWorkerKey))
+        .thenAnswer(
+            invocation -> {
+              fetchStarted.countDown();
+              assertThat(releaseFetch.await(5, TimeUnit.SECONDS)).isTrue();
+              return workers;
+            });
+
+    RedisShardBackplane backplane = createBackplane("coalesce-expired-refresh-test");
+    backplane.start("coalesceExpired/test:0000", name -> {});
+
+    ExecutorService executor = Executors.newFixedThreadPool(2);
+    try {
+      Future<Collection<ShardWorker>> first = executor.submit(backplane::getStorageWorkers);
+      assertThat(fetchStarted.await(5, TimeUnit.SECONDS)).isTrue();
+      Future<Collection<ShardWorker>> second = executor.submit(backplane::getStorageWorkers);
+      Thread.sleep(50);
+      releaseFetch.countDown();
+
+      assertThat(first.get(5, TimeUnit.SECONDS)).hasSize(2);
+      assertThat(second.get(5, TimeUnit.SECONDS)).hasSize(2);
+      verify(jedis, times(1)).hgetAll(storageWorkerKey);
+    } finally {
+      releaseFetch.countDown();
+      executor.shutdownNow();
+    }
+  }
+
+  private static Map<String, String> activeStorageWorkersMap(String... endpoints) {
+    long expireAt = System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(5);
+    ImmutableMap.Builder<String, String> builder = ImmutableMap.builder();
+    for (String endpoint : endpoints) {
+      ShardWorker worker =
+          ShardWorker.newBuilder().setEndpoint(endpoint).setExpireAt(expireAt).build();
+      builder.put(endpoint, ShardCodec.DEFAULT_CODEC.worker().print(worker));
+    }
+    return builder.buildOrThrow();
+  }
+
+  private static Set<String> workerEndpoints(Collection<ShardWorker> workers) {
+    return workers.stream().map(ShardWorker::getEndpoint).collect(Collectors.toSet());
+  }
+
+  @Test
+  public void refreshStorageWorkersBypassesFreshCache() throws IOException {
+    String storageWorkerKey = configs.getBackplane().getWorkersHashName() + "_storage";
+    UnifiedJedis jedis = mock(UnifiedJedis.class);
+    when(mockJedisClusterFactory.get()).thenReturn(jedis);
+    when(jedis.hgetAll(storageWorkerKey))
+        .thenReturn(activeStorageWorkersMap("worker-1"))
+        .thenReturn(activeStorageWorkersMap("worker-1", "worker-2"));
+
+    RedisShardBackplane backplane = createBackplane("refresh-storage-workers-test");
+    backplane.start("refresh/test:0000", name -> {});
+
+    assertThat(workerEndpoints(backplane.getStorageWorkers())).containsExactly("worker-1");
+    assertThat(workerEndpoints(backplane.getStorageWorkers())).containsExactly("worker-1");
+    verify(jedis, times(1)).hgetAll(storageWorkerKey);
+
+    assertThat(workerEndpoints(backplane.refreshStorageWorkers()))
+        .containsExactly("worker-1", "worker-2");
+    verify(jedis, times(2)).hgetAll(storageWorkerKey);
+
+    assertThat(workerEndpoints(backplane.getStorageWorkers()))
+        .containsExactly("worker-1", "worker-2");
+    verify(jedis, times(2)).hgetAll(storageWorkerKey);
+  }
+
+  @Test
+  public void refreshStorageWorkersCoalescesWaitingCallersAfterInFlightFetch() throws Exception {
+    String storageWorkerKey = configs.getBackplane().getWorkersHashName() + "_storage";
+    UnifiedJedis jedis = mock(UnifiedJedis.class);
+    when(mockJedisClusterFactory.get()).thenReturn(jedis);
+
+    CountDownLatch fetch1Started = new CountDownLatch(1);
+    CountDownLatch releaseFetch1 = new CountDownLatch(1);
+    AtomicInteger fetchCount = new AtomicInteger(0);
+    when(jedis.hgetAll(storageWorkerKey))
+        .thenAnswer(
+            invocation -> {
+              int call = fetchCount.incrementAndGet();
+              if (call == 1) {
+                fetch1Started.countDown();
+                assertThat(releaseFetch1.await(5, TimeUnit.SECONDS)).isTrue();
+                return activeStorageWorkersMap("worker-1");
+              }
+              return activeStorageWorkersMap("worker-1", "worker-2");
+            });
+
+    RedisShardBackplane backplane = createBackplane("coalesce-refresh-storage-workers-test");
+    backplane.start("coalesce/test:0000", name -> {});
+
+    ExecutorService executor = Executors.newFixedThreadPool(3);
+    try {
+      Future<Collection<ShardWorker>> initialFetch = executor.submit(backplane::getStorageWorkers);
+      assertThat(fetch1Started.await(5, TimeUnit.SECONDS)).isTrue();
+
+      CountDownLatch waiter1Started = new CountDownLatch(1);
+      CountDownLatch waiter2Started = new CountDownLatch(1);
+      Thread[] waiterThreads = new Thread[2];
+      Future<Collection<ShardWorker>> refresh1 =
+          executor.submit(
+              () -> {
+                waiterThreads[0] = Thread.currentThread();
+                waiter1Started.countDown();
+                return backplane.refreshStorageWorkers();
+              });
+      Future<Collection<ShardWorker>> refresh2 =
+          executor.submit(
+              () -> {
+                waiterThreads[1] = Thread.currentThread();
+                waiter2Started.countDown();
+                return backplane.refreshStorageWorkers();
+              });
+
+      assertThat(waiter1Started.await(5, TimeUnit.SECONDS)).isTrue();
+      assertThat(waiter2Started.await(5, TimeUnit.SECONDS)).isTrue();
+      long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+      while ((waiterThreads[0].getState() != Thread.State.BLOCKED
+              || waiterThreads[1].getState() != Thread.State.BLOCKED)
+          && System.nanoTime() < deadlineNanos) {
+        Thread.sleep(5);
+      }
+      assertThat(waiterThreads[0].getState()).isEqualTo(Thread.State.BLOCKED);
+      assertThat(waiterThreads[1].getState()).isEqualTo(Thread.State.BLOCKED);
+
+      releaseFetch1.countDown();
+
+      assertThat(workerEndpoints(initialFetch.get(5, TimeUnit.SECONDS)))
+          .containsExactly("worker-1");
+      assertThat(workerEndpoints(refresh1.get(5, TimeUnit.SECONDS)))
+          .containsExactly("worker-1", "worker-2");
+      assertThat(workerEndpoints(refresh2.get(5, TimeUnit.SECONDS)))
+          .containsExactly("worker-1", "worker-2");
+      verify(jedis, times(2)).hgetAll(storageWorkerKey);
+    } finally {
+      releaseFetch1.countDown();
+      executor.shutdownNow();
+    }
+  }
+
+  @Test
+  public void refreshStorageWorkersRetriesAfterFailedRefresh() throws IOException {
+    String storageWorkerKey = configs.getBackplane().getWorkersHashName() + "_storage";
+    UnifiedJedis jedis = mock(UnifiedJedis.class);
+    when(mockJedisClusterFactory.get()).thenReturn(jedis);
+    when(jedis.hgetAll(storageWorkerKey))
+        .thenReturn(activeStorageWorkersMap("worker-1"))
+        .thenThrow(new JedisConnectionException("Unexpected end of stream."))
+        .thenReturn(activeStorageWorkersMap("worker-1", "worker-2"));
+
+    RedisShardBackplane backplane = createBackplane("failed-refresh-storage-workers-test");
+    backplane.start("failedRefresh/test:0000", name -> {});
+
+    assertThat(workerEndpoints(backplane.getStorageWorkers())).containsExactly("worker-1");
+    assertThrows(IOException.class, backplane::refreshStorageWorkers);
+    assertThat(workerEndpoints(backplane.refreshStorageWorkers()))
+        .containsExactly("worker-1", "worker-2");
+    verify(jedis, times(3)).hgetAll(storageWorkerKey);
   }
 }
