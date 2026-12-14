@@ -1416,7 +1416,7 @@ public class ServerInstanceTest {
         .thenReturn(new Backplane.ScanResult<>("0", ImmutableList.of()));
 
     ActionCache actionCache =
-        new ShardActionCache(10L, failingLeaderBackplane, newDirectExecutorService());
+        new ShardActionCache(10, failingLeaderBackplane, newDirectExecutorService());
     ServerInstance monitorInstance =
         new ServerInstance(
             "shard-monitor",
@@ -1433,6 +1433,7 @@ public class ServerInstanceTest {
             /* mergeExecutions= */ true,
             mockOnStop,
             CacheBuilder.newBuilder().build(mockInstanceLoader),
+            /* rand= */ new Random(),
             /* actionCacheFetchService= */ listeningDecorator(newSingleThreadExecutor()),
             false);
     try {
