@@ -905,8 +905,17 @@ public class ServerInstance extends NodeInstance {
       throw new RuntimeException(e.getCause());
     }
     if (digest.getSize() == POPULATE_SIZE_FOR_HASH) {
-      Digest responseDigest = Iterables.getOnlyElement(missingOrPopulated);
-      if (responseDigest.getSizeBytes() == POPULATE_SIZE_FOR_HASH) {
+      Digest responseDigest = Iterables.getOnlyElement(missingOrPopulated, null);
+      if (responseDigest == null || responseDigest.getSizeBytes() == POPULATE_SIZE_FOR_HASH) {
+        return false;
+      }
+      result.mergeFrom(responseDigest);
+      return true;
+    }
+    if (digest.getSize() == -1) {
+      // A lookup that omits the digest has not resolved its size.
+      Digest responseDigest = Iterables.getOnlyElement(missingOrPopulated, null);
+      if (responseDigest == null || responseDigest.getSizeBytes() == -1) {
         return false;
       }
       result.mergeFrom(responseDigest);
