@@ -641,6 +641,7 @@ public class RedisShardBackplane implements Backplane {
     CasIndexSettings settings = new CasIndexSettings();
     settings.casQuery = configs.getBackplane().getCasPrefix() + ":*";
     settings.scanAmount = 10000;
+    settings.storageWorkersHashName = configs.getBackplane().getWorkersHashName() + "_storage";
     return client.call(jedis -> WorkerIndexer.removeWorkerIndexesFromCas(jedis, settings));
   }
 
