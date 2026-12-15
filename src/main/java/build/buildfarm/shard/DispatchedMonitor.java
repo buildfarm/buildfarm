@@ -25,6 +25,9 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.UncheckedExecutionException;
 import com.google.protobuf.Duration;
+import io.opentelemetry.instrumentation.annotations.SpanAttribute;
+import io.opentelemetry.instrumentation.annotations.WithSpan;
+import io.prometheus.client.Counter;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -46,7 +49,20 @@ import lombok.extern.java.Log;
  */
 @Log
 public class DispatchedMonitor implements Runnable {
+  private static final Counter iterations =
+      Counter.build()
+          .name("dispatched_monitor_iterations_total")
+          .labelNames("result")
+          .help("Total number of DispatchedMonitor iterations by outcome.")
+          .register();
+  private static final Counter requeuedOperations =
+      Counter.build()
+          .name("dispatched_monitor_requeued_total")
+          .help("Total number of overdue dispatched operations submitted for requeuing.")
+          .register();
+
   private final BooleanSupplier shouldStop;
+  private final BooleanSupplier isLeader;
   private final Scannable<DispatchedOperation> location;
   private final BiFunction<QueueEntry, Duration, ListenableFuture<Void>> requeuer;
   private final int intervalSeconds;
@@ -63,11 +79,13 @@ public class DispatchedMonitor implements Runnable {
    */
   public DispatchedMonitor(
       BooleanSupplier shouldStop,
+      BooleanSupplier isLeader,
       Scannable<DispatchedOperation> location,
       BiFunction<QueueEntry, Duration, ListenableFuture<Void>> requeuer,
       int intervalSeconds,
       Duration requeueDelay) {
     this.shouldStop = shouldStop;
+    this.isLeader = isLeader;
     this.location = location;
     this.requeuer = requeuer;
     this.intervalSeconds = intervalSeconds;
@@ -84,11 +102,14 @@ public class DispatchedMonitor implements Runnable {
    * @param now the current timestamp in milliseconds used for calculating overdue duration
    * @return a listenable future that completes when the requeue operation finishes
    */
-  private ListenableFuture<Void> requeueDispatchedExecution(DispatchedOperation o, long now) {
+  @WithSpan
+  private ListenableFuture<Void> requeueDispatchedExecution(
+      @SpanAttribute("dispatchedOperation") DispatchedOperation o, long now) {
     QueueEntry queueEntry = o.getQueueEntry();
     String operationName = queueEntry.getExecuteEntry().getOperationName();
 
     logOverdueOperation(o, now);
+    requeuedOperations.inc();
     ListenableFuture<Void> requeuedFuture = requeuer.apply(queueEntry, requeueDelay);
     long startTime = System.nanoTime();
     requeuedFuture.addListener(
@@ -111,7 +132,9 @@ public class DispatchedMonitor implements Runnable {
    * @param o the overdue dispatched operation
    * @param now the current timestamp in milliseconds
    */
-  private void logOverdueOperation(DispatchedOperation o, long now) {
+  @WithSpan
+  private void logOverdueOperation(
+      @SpanAttribute("dispatchedOperation") DispatchedOperation o, long now) {
     // log that the dispatched operation is overdue in order to indicate that it should be requeued.
     String operationName = o.getQueueEntry().getExecuteEntry().getOperationName();
     long overdue_amount = now - o.getRequeueAt();
@@ -156,6 +179,7 @@ public class DispatchedMonitor implements Runnable {
    *     results (successful operations return null, failed operations return null due to
    *     successfulAsList behavior)
    */
+  @WithSpan
   private ListenableFuture<List<Void>> submitAll() {
     ImmutableList.Builder<ListenableFuture<Void>> requeuedFutures = ImmutableList.builder();
     try {
@@ -213,8 +237,16 @@ public class DispatchedMonitor implements Runnable {
    *
    * @throws InterruptedException if the thread is interrupted while waiting for requeue operations
    */
+  @WithSpan
   void iterate() throws InterruptedException {
-    getOnlyInterruptibly(submitAll());
+    // Only perform work if this node is the leader
+    if (isLeader.getAsBoolean()) {
+      iterations.labels("executed").inc();
+      getOnlyInterruptibly(submitAll());
+    } else {
+      iterations.labels("skipped").inc();
+      log.log(Level.FINE, "DispatchedMonitor: Skipping iteration (not leader)");
+    }
   }
 
   /**

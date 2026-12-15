@@ -32,6 +32,7 @@ java_library(
         "@buildfarm_maven//:io_grpc_grpc_protobuf",
         "@buildfarm_maven//:io_grpc_grpc_stub",
         "@buildfarm_maven//:io_netty_netty_codec_http",
+        "@buildfarm_maven//:io_opentelemetry_instrumentation_opentelemetry_instrumentation_annotations",
         "@buildfarm_maven//:io_prometheus_simpleclient",
         "@buildfarm_maven//:net_javacrumbs_future_converter_future_converter_java8_guava",
         "@buildfarm_maven//:org_apache_commons_commons_pool2",

@@ -104,6 +104,7 @@ import io.grpc.StatusRuntimeException;
 import io.grpc.protobuf.StatusProto;
 import io.grpc.stub.ServerCallStreamObserver;
 import io.grpc.stub.StreamObserver;
+import io.prometheus.client.CollectorRegistry;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -1657,5 +1658,56 @@ public class ServerInstanceTest {
     correlatedInvocationsId =
         instance.indexCorrelatedInvocations(new java.net.URI("https://" + uuid));
     assertThat(correlatedInvocationsId).isEqualTo("https://" + uuid);
+  }
+
+  @Test
+  public void startProceedsAndFailsOpenWhenLeaderElectionThrowsIOException() throws Exception {
+    Backplane failingLeaderBackplane = mock(Backplane.class);
+    when(failingLeaderBackplane.tryBecomeLeader(ServerInstance.ELECTION_KEY_DISPATCHEDMONITOR))
+        .thenThrow(new IOException("NOPERM"));
+    when(failingLeaderBackplane.isLeader(ServerInstance.ELECTION_KEY_DISPATCHEDMONITOR))
+        .thenThrow(new IOException("NOPERM"));
+    when(failingLeaderBackplane.scanDispatchedOperations(
+            anyString(), org.mockito.ArgumentMatchers.anyInt()))
+        .thenReturn(new Backplane.ScanResult<>("0", ImmutableList.of()));
+
+    ActionCache actionCache =
+        new ShardActionCache(10, failingLeaderBackplane, newDirectExecutorService());
+    ServerInstance monitorInstance =
+        new ServerInstance(
+            "shard-monitor",
+            failingLeaderBackplane,
+            actionCache,
+            /* runDispatchedMonitor= */ true,
+            /* dispatchedMonitorIntervalSeconds= */ 1,
+            /* runOperationQueuer= */ false,
+            /* maxBlobSize= */ 0,
+            /* maxCpu= */ 1,
+            /* maxRequeueAttempts= */ 1,
+            /* maxActionTimeout= */ Duration.getDefaultInstance(),
+            /* useDenyList= */ true,
+            /* mergeExecutions= */ true,
+            mockOnStop,
+            CacheBuilder.newBuilder().build(mockInstanceLoader),
+            /* rand= */ new Random(),
+            /* actionCacheFetchService= */ listeningDecorator(newSingleThreadExecutor()),
+            false);
+    try {
+      Double errorsBefore =
+          CollectorRegistry.defaultRegistry.getSampleValue(
+              "dispatched_monitor_leader_check_errors_total");
+      double initialErrors = errorsBefore == null ? 0.0 : errorsBefore;
+      monitorInstance.start("monitor/test:0000");
+      verify(failingLeaderBackplane, times(1))
+          .tryBecomeLeader(ServerInstance.ELECTION_KEY_DISPATCHEDMONITOR);
+      verify(failingLeaderBackplane, org.mockito.Mockito.timeout(5000).atLeastOnce())
+          .scanDispatchedOperations(anyString(), org.mockito.ArgumentMatchers.anyInt());
+      Double errorsAfter =
+          CollectorRegistry.defaultRegistry.getSampleValue(
+              "dispatched_monitor_leader_check_errors_total");
+      assertThat(errorsAfter).isGreaterThan(initialErrors);
+    } finally {
+      monitorInstance.stop();
+    }
   }
 }

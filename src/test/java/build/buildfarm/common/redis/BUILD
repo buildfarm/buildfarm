@@ -11,12 +11,14 @@ COMMON_DEPS = [
     "@buildfarm_maven//:com_google_guava_guava",
     "@buildfarm_maven//:com_google_truth_truth",
     "@buildfarm_maven//:io_grpc_grpc_api",
+    "@buildfarm_maven//:io_prometheus_simpleclient",
     "@buildfarm_maven//:org_mockito_mockito_core",
     "@buildfarm_maven//:redis_clients_jedis",
 ]
 
 NATIVE_REDIS_TESTS = [
     "BalancedRedisQueueTest.java",
+    "LeaderElectionTest.java",
     "RedisNodeHashesTest.java",
     "RedisQueueTest.java",
     "RedisPriorityQueueTest.java",
@@ -106,6 +108,26 @@ java_test(
     name = "hashmap-redis",
     size = "small",
     srcs = ["RedisHashMapTest.java"],
+    tags = [
+        "exclusive",
+        "redis",
+    ],
+    test_class = "build.buildfarm.AllTests",
+    deps = COMMON_DEPS,
+)
+
+java_test(
+    name = "leaderelection",
+    size = "small",
+    srcs = ["LeaderElectionMockTest.java"],
+    test_class = "build.buildfarm.AllTests",
+    deps = COMMON_DEPS,
+)
+
+java_test(
+    name = "leaderelection-redis",
+    size = "small",
+    srcs = ["LeaderElectionTest.java"],
     tags = [
         "exclusive",
         "redis",
