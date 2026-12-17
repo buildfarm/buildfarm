@@ -185,7 +185,6 @@ public abstract class CASFileCache implements ContentAddressableStorage {
   private final Executor accessRecorder;
   private final ExecutorService expireService;
   private LRUDB db;
-  private FileStoreMover fileStoreMover;
   private volatile Deadline saveLRUAfter = Deadline.after(10, MINUTES);
   private final Path lru;
 
@@ -1343,9 +1342,8 @@ public abstract class CASFileCache implements ContentAddressableStorage {
       Files.createDirectories(dir);
     }
     fileStore = Files.getFileStore(root);
-    if (fileStoreMover == null) {
-      fileStoreMover = FileStoreMover.probe(root);
-      db = new TextLRUDB(fileStoreMover);
+    if (db == null) {
+      db = new TextLRUDB(FileStoreMover.probe(root));
     }
     try {
       blockSize = fileStore.getBlockSize();
@@ -2794,7 +2792,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
         boolean inserted = false;
         try {
           // acquire the key lock
-          fileStoreMover.move(writePath, CASFileCache.this.getPath(actual, key));
+          Files.createLink(CASFileCache.this.getPath(actual, key), writePath);
           existingEntry = safeStorageInsertion(key, entry);
           inserted = existingEntry == null;
         } catch (FileAlreadyExistsException e) {
