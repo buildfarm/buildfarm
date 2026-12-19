@@ -106,6 +106,7 @@ import build.buildfarm.instance.server.NodeInstance;
 import build.buildfarm.instance.stub.StubInstance;
 import build.buildfarm.metrics.prometheus.PrometheusPublisher;
 import build.buildfarm.shard.DispatchedMonitor;
+import build.buildfarm.shard.NoAvailableWorkersException;
 import build.buildfarm.shard.RemoteInputStreamFactory;
 import build.buildfarm.shard.Shard;
 import build.buildfarm.shard.Util;

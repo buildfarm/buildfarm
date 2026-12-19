@@ -12,11 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package build.buildfarm.shard.instance;
+package build.buildfarm.shard;
 
 import java.io.IOException;
 
-class NoAvailableWorkersException extends IOException {
+public class NoAvailableWorkersException extends IOException {
   NoAvailableWorkersException() {
     super("no available workers");
   }
