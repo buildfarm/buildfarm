@@ -163,6 +163,7 @@ class DirectoryEntryCFCTest {
     Digest fileDigest = DIGEST_UTIL.compute(content);
     blobs.put(fileDigest, content);
     fileCache.put(new ContentAddressableStorage.Blob(content, DIGEST_UTIL));
+    assertThat(fileCache.directoryStorageCount()).isEqualTo(0);
     Directory directory =
         Directory.newBuilder()
             .addFiles(
@@ -175,15 +176,18 @@ class DirectoryEntryCFCTest {
     try {
       Path path =
           getInterruptiblyOrIOException(fileCache.putDirectory(digest, index, synchronous)).path();
+      assertThat(fileCache.directoryStorageCount()).isEqualTo(1);
       fileCache.decrementReferences(
           ImmutableList.of(),
           ImmutableList.of(DigestUtil.toDigest(digest)),
           DIGEST_UTIL.getDigestFunction());
-      Entry entry = storage.remove(fileCache.getDirectoryKey(digest));
+      Entry entry = fileCache.removeStorageEntry(fileCache.getDirectoryKey(digest));
+      assertThat(fileCache.directoryStorageCount()).isEqualTo(0);
       getInterruptiblyOrIOException(fileCache.dischargeEntryFuture(entry, synchronous));
       Directories.remove(path, Files.getFileStore(root));
       Path refetched =
           getInterruptiblyOrIOException(fileCache.putDirectory(digest, index, synchronous)).path();
+      assertThat(fileCache.directoryStorageCount()).isEqualTo(1);
       assertThat(Files.readAllBytes(refetched.resolve("file"))).isEqualTo(content.toByteArray());
     } finally {
       synchronous.shutdown();
@@ -668,6 +672,7 @@ class DirectoryEntryCFCTest {
 
       getInterruptiblyOrIOException(fileCache.start(/* skipLoad= */ false));
 
+      assertThat(fileCache.directoryStorageCount()).isEqualTo(1);
       Entry entry = storage.get(dirKey);
       assertThat(entry).isNotNull();
       // On a real filesystem, directory attrs.size() returns at least one block (typically 4096).

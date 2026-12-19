@@ -644,7 +644,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
                     format(
                         "nonexistent entry %s did not match last unreferenced entry, restoring it",
                         key));
-                storage.put(key, removedEntry);
+                putStorageEntry(key, removedEntry, /* ifAbsent= */ false);
               }
             }
             if (removed && isExecutable) {
@@ -1644,7 +1644,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
           String key = fileEntryKey.key();
           // populate key if it is not currently stored.
           Entry e = new Entry(key, size, Deadline.after(10, SECONDS));
-          checkState(storage.put(e.key, e) == null, key);
+          checkState(putStorageEntry(e.key, e, /* ifAbsent= */ false) == null, key);
           onStartPut.accept(fileEntryKey.digest());
           synchronized (this) {
             if (e.decrementReference(header)) {
@@ -1947,10 +1947,18 @@ public abstract class CASFileCache implements ContentAddressableStorage {
 
     lock.lock();
     try {
-      return storage.putIfAbsent(key, entry);
+      return putStorageEntry(key, entry, /* ifAbsent= */ true);
     } finally {
       lock.unlock();
     }
+  }
+
+  protected Entry putStorageEntry(String key, Entry entry, boolean ifAbsent) {
+    return ifAbsent ? storage.putIfAbsent(key, entry) : storage.put(key, entry);
+  }
+
+  protected Entry removeStorageEntry(String key) {
+    return storage.remove(key);
   }
 
   private Entry safeStorageRemoval(Digest digest, String key) throws IOException {
@@ -1981,7 +1989,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
     } catch (NoSuchFileException e) {
       // ignore, already removed
     } finally {
-      entry = storage.remove(key);
+      entry = removeStorageEntry(key);
       if (deleteExpiredPath) {
         // only valid for files with 2-step
         try {
@@ -2056,7 +2064,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
             Level.SEVERE,
             "removed entry %s did not match last unreferenced entry, restoring it",
             e.key);
-        storage.put(e.key, removedEntry);
+        putStorageEntry(e.key, removedEntry, /* ifAbsent= */ false);
       }
       // possibly delegated, but no removal, if we're interrupted, abort loop
       if (interrupted || Thread.currentThread().isInterrupted()) {
@@ -2506,7 +2514,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
     }
 
     if (!entryExists(e)) {
-      Entry removedEntry = storage.remove(key);
+      Entry removedEntry = removeStorageEntry(key);
       if (removedEntry != null) {
         unlinkEntry(removedEntry);
       }
