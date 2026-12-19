@@ -233,7 +233,16 @@ public class InputFetcher implements Runnable {
     QueuedOperation queuedOperation;
     Path execDir;
     try {
-      queuedOperation = workerContext.getQueuedOperation(executionContext.queueEntry);
+      Timestamp retrievalStart = Timestamps.now();
+      try {
+        queuedOperation = workerContext.getQueuedOperation(executionContext.queueEntry);
+      } finally {
+        executionContext
+            .workerExecutedMetadata
+            .getQueuedOperationRetrievalBuilder()
+            .setStart(retrievalStart)
+            .setEnd(Timestamps.now());
+      }
       List<String> constraintFailures = validateQueuedOperation(queuedOperation);
       if (!constraintFailures.isEmpty()) {
         log.log(
@@ -344,8 +353,15 @@ public class InputFetcher implements Runnable {
             .build();
     boolean claimed;
     // PMD exemption false positive: unused variable
+    Timestamp slotWaitStart = Timestamps.now();
     try (StallState state = new StallState()) {
       claimed = owner.output().claim(fetchedExecutionContext);
+    } finally {
+      executionContext
+          .workerExecutedMetadata
+          .getExecutionSlotWaitBuilder()
+          .setStart(slotWaitStart)
+          .setEnd(Timestamps.now());
     }
     executionContext.poller.pause();
     if (claimed) {

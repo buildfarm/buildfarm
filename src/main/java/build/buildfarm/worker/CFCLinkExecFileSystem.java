@@ -40,6 +40,8 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.protobuf.Timestamp;
+import com.google.protobuf.util.Timestamps;
 import io.grpc.Context;
 import io.grpc.Context.CancellableContext;
 import java.io.IOException;
@@ -104,26 +106,35 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
 
   @SuppressWarnings("ConstantConditions")
   private ListenableFuture<Void> put(
-      Digest digest, Path path, boolean isExecutable, Consumer<String> onKey) {
+      Digest digest,
+      Path path,
+      boolean isExecutable,
+      Consumer<String> onKey,
+      WorkerExecutedMetadata.Builder metadata) {
     if (digest.getSize() == 0) {
       return listeningDecorator(fetchService)
           .submit(
               () -> {
+                Timestamp start = Timestamps.now();
                 Files.createFile(path);
+                WorkerTimings.recordFilesystemSetup(metadata, start);
                 // ignore executable
                 return null;
               });
     }
     String key = fileCache.getKey(digest, isExecutable);
     return transformAsync(
-        fileCache.put(digest, isExecutable, fetchService),
+        WorkerTimings.timeCasRead(
+            metadata, () -> fileCache.put(digest, isExecutable, fetchService)),
         pathResult -> {
           checkNotNull(key);
           // we saw null entries in the built immutable list without synchronization
           onKey.accept(key);
           if (digest.getSize() != 0) {
             try {
+              Timestamp start = Timestamps.now();
               Files.createLink(path, pathResult.path());
+              WorkerTimings.recordFilesystemSetup(metadata, start);
             } catch (IOException e) {
               return immediateFailedFuture(e);
             }
@@ -134,9 +145,14 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
   }
 
   private ListenableFuture<Void> catchingPut(
-      Digest digest, Path root, Path path, boolean isExecutable, Consumer<String> onKey) {
+      Digest digest,
+      Path root,
+      Path path,
+      boolean isExecutable,
+      Consumer<String> onKey,
+      WorkerExecutedMetadata.Builder metadata) {
     return catching(
-        put(digest, path, isExecutable, onKey),
+        put(digest, path, isExecutable, onKey, metadata),
         e -> new ViolationException(digest, root.relativize(path), isExecutable, e));
   }
 
@@ -144,9 +160,11 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
   private ListenableFuture<PathResult> linkDirectory(
       Path execPath,
       Digest digest,
-      Map<build.bazel.remote.execution.v2.Digest, Directory> directoriesIndex) {
+      Map<build.bazel.remote.execution.v2.Digest, Directory> directoriesIndex,
+      WorkerExecutedMetadata.Builder metadata) {
     return transformAsync(
-        fileCache.putDirectory(digest, directoriesIndex, fetchService),
+        WorkerTimings.timeCasRead(
+            metadata, () -> fileCache.putDirectory(digest, directoriesIndex, fetchService)),
         pathResult -> {
           Path path = pathResult.path();
           if (pathResult.isMissed()) {
@@ -154,7 +172,9 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
                 String.format(
                     "putDirectory(%s, %s) created", execPath, DigestUtil.toString(digest)));
           }
+          Timestamp start = Timestamps.now();
           Files.createSymbolicLink(execPath, path);
+          WorkerTimings.recordFilesystemSetup(metadata, start);
           return immediateFuture(pathResult);
         },
         fetchService);
@@ -346,10 +366,12 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
       if (outputDirectory == null && linkedDirectories.contains(dir)) {
         Digest digest = (Digest) attrs.fileKey();
         build.bazel.remote.execution.v2.Digest reapiDigest = DigestUtil.toDigest(digest);
-        workerExecutedMetadata.addLinkedInputDirectories(root.relativize(dir).toString());
+        synchronized (workerExecutedMetadata) {
+          workerExecutedMetadata.addLinkedInputDirectories(root.relativize(dir).toString());
+        }
         futures.add(
             transform(
-                linkDirectory(dir, digest, index),
+                linkDirectory(dir, digest, index, workerExecutedMetadata),
                 pathResult -> {
                   inputDirectories.add(reapiDigest);
                   if (pathResult.isMissed()) {
@@ -382,12 +404,19 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
       boolean terminate = false;
       if (attrs.isSymbolicLink()) {
         ExecSymlinkAttributes symlinkAttrs = (ExecSymlinkAttributes) attrs;
-        populate = putSymlink(file, symlinkAttrs.target());
+        populate = putSymlink(file, symlinkAttrs.target(), workerExecutedMetadata);
       } else if (attrs.isRegularFile()) {
         Digest digest = (Digest) attrs.fileKey();
         ExecFileAttributes fileAttrs = (ExecFileAttributes) attrs;
         // mild risk here with inputFiles missing a key that was referenced...
-        populate = catchingPut(digest, root, file, fileAttrs.isExecutable(), inputFiles::add);
+        populate =
+            catchingPut(
+                digest,
+                root,
+                file,
+                fileAttrs.isExecutable(),
+                inputFiles::add,
+                workerExecutedMetadata);
       } else {
         populate = immediateFailedFuture(new IOException("unknown file type for " + file));
         terminate = true;
@@ -404,6 +433,7 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
       LinkExecFileVisitor visitor,
       Consumer<Throwable> onCancelled)
       throws IOException, InterruptedException {
+    Timestamp setupStart = Timestamps.now();
     if (Files.exists(execDir)) {
       Directories.remove(execDir, fileStore);
     }
@@ -411,6 +441,7 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
 
     ExecTree execTree = new ExecTree(directoriesIndex);
     execTree.walk(execDir, inputRootDigest, visitor);
+    WorkerTimings.recordFilesystemSetup(visitor.workerExecutedMetadata, setupStart);
     Iterable<ListenableFuture<Void>> fetchedFutures = visitor.futures();
     boolean success = false;
     try {
@@ -468,6 +499,7 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
       @Nullable UserPrincipal owner,
       WorkerExecutedMetadata.Builder workerExecutedMetadata)
       throws IOException, InterruptedException {
+    Timestamp setupStart = Timestamps.now();
     OutputDirectory outputDirectory = createOutputDirectory(command);
     Path execDir = root().resolve(operationName);
 
@@ -483,6 +515,7 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
                         directoriesIndex, DigestUtil.toDigest(inputRootDigest), ignorePaths),
                     execDir::resolve))
             : ImmutableSet.of(); // does this work on windows with / separators?
+    WorkerTimings.recordFilesystemSetup(workerExecutedMetadata, setupStart);
     LinkExecFileVisitor visitor =
         new LinkExecFileVisitor(
             workerExecutedMetadata,
@@ -506,6 +539,7 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
     rootInputFiles.put(execDir, visitor.inputFiles());
     rootInputDirectories.put(execDir, visitor.inputDirectories());
 
+    setupStart = Timestamps.now();
     log.log(Level.FINER, operationName + " stamping output directories");
     boolean stamped = false;
     try {
@@ -519,6 +553,7 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
     if (owner != null) {
       Directories.setAllOwner(execDir, owner);
     }
+    WorkerTimings.recordFilesystemSetup(workerExecutedMetadata, setupStart);
     return execDir;
   }
 

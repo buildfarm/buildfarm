@@ -154,7 +154,6 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.UserPrincipal;
 import java.util.ArrayDeque;
 import java.util.List;
-import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
@@ -822,6 +821,8 @@ public final class Worker extends LoggingMain {
     if (configs.getWorker().getPublicName().isEmpty()) {
       throw new ConfigurationException("worker's public name should not be empty");
     }
+    String hostName = InetAddress.getLocalHost().getHostName();
+    String workerId = hostName + "-" + session;
 
     workerStubs =
         WorkerStubs.create(
@@ -953,11 +954,14 @@ public final class Worker extends LoggingMain {
 
                   recordMetric(
                       spanBuilderDecorator(
-                          requestMetadata.getCorrelatedInvocationsId(),
-                          requestMetadata.getToolInvocationId(),
-                          requestMetadata.getActionMnemonic(),
-                          requestMetadata.getTargetId(),
-                          execution.getName()),
+                              requestMetadata.getCorrelatedInvocationsId(),
+                              requestMetadata.getToolInvocationId(),
+                              requestMetadata.getActionMnemonic(),
+                              requestMetadata.getTargetId(),
+                              execution.getName())
+                          .andThen(
+                              builder ->
+                                  builder.setAttribute("worker", executionMetadata.getWorker())),
                       statusCode,
                       exitCode,
                       executionMetadata);
@@ -988,7 +992,10 @@ public final class Worker extends LoggingMain {
               String name,
               Timestamp start,
               Timestamp end) {
-            if (tracer != null) {
+            if (tracer != null
+                && !start.equals(Timestamp.getDefaultInstance())
+                && !end.equals(Timestamp.getDefaultInstance())
+                && Timestamps.compare(start, end) <= 0) {
               SpanBuilder builder = tracer.spanBuilder(name);
               decorator.accept(builder);
               Span span =
@@ -1000,28 +1007,21 @@ public final class Worker extends LoggingMain {
             }
           }
 
-          private static void decorateExecution(
-              SpanBuilder spanBuilder, ExecutedActionMetadata metadata) {
-            WorkerExecutedMetadata workerExecutedMetadata = null;
+          private static WorkerExecutedMetadata workerMetadata(ExecutedActionMetadata metadata) {
             // awkward that we have to deserialize these through the Any, but hopefully fast enough
             // given the immediate construction
             for (Any auxiliaryMetadata : metadata.getAuxiliaryMetadataList()) {
               if (auxiliaryMetadata.is(WorkerExecutedMetadata.class)) {
                 try {
                   // take the first WorkerExecutedMetadata
-                  workerExecutedMetadata = auxiliaryMetadata.unpack(WorkerExecutedMetadata.class);
-                  break;
+                  return auxiliaryMetadata.unpack(WorkerExecutedMetadata.class);
                 } catch (InvalidProtocolBufferException e) {
                   // unlikely
                 }
               }
             }
 
-            if (workerExecutedMetadata != null) {
-              for (Map.Entry<String, Long> entry : workerExecutedMetadata.getUsage().entrySet()) {
-                spanBuilder.setAttribute("usage." + entry.getKey(), entry.getValue());
-              }
-            }
+            return WorkerExecutedMetadata.getDefaultInstance();
           }
 
           private static void decorateResult(
@@ -1037,7 +1037,11 @@ public final class Worker extends LoggingMain {
               int exitCode,
               ExecutedActionMetadata metadata) {
             recordSpan(
-                decorator,
+                decorator.andThen(
+                    builder ->
+                        builder
+                            .setAttribute("worker", metadata.getWorker())
+                            .setAttribute("worker_id", workerId)),
                 parent -> recordAction(parent, statusCode, exitCode, metadata),
                 "action",
                 metadata.getQueuedTimestamp(),
@@ -1055,7 +1059,7 @@ public final class Worker extends LoggingMain {
 
           void recordAction(
               Context parent, int statusCode, int exitCode, ExecutedActionMetadata metadata) {
-            // otel
+            WorkerExecutedMetadata worker = workerMetadata(metadata);
             recordSpan(
                 parented(parent, null),
                 null,
@@ -1064,12 +1068,27 @@ public final class Worker extends LoggingMain {
                 metadata.getWorkerStartTimestamp());
             recordSpan(
                 parented(parent, null),
-                null,
+                fetch -> {
+                  recordTiming(
+                      fetch, "queued operation retrieval", worker.getQueuedOperationRetrieval());
+                  recordTiming(fetch, "CAS input reads", worker.getInputCasReads());
+                  recordTiming(fetch, "local filesystem setup", worker.getInputFilesystemSetup());
+                  recordTiming(fetch, "action execution slot wait", worker.getExecutionSlotWait());
+                  recordTiming(fetch, "execution queue handoff", worker.getExecutionQueueHandoff());
+                },
                 "action input fetch",
                 metadata.getInputFetchStartTimestamp(),
-                metadata.getInputFetchCompletedTimestamp());
+                worker.getExecutionQueueHandoff().hasEnd()
+                    ? worker.getExecutionQueueHandoff().getEnd()
+                    : metadata.getInputFetchCompletedTimestamp());
             recordSpan(
-                parented(parent, spanBuilder -> decorateExecution(spanBuilder, metadata)),
+                parented(
+                    parent,
+                    builder ->
+                        worker
+                            .getUsageMap()
+                            .forEach(
+                                (name, value) -> builder.setAttribute("usage." + name, value))),
                 null,
                 "action execution",
                 metadata.getExecutionStartTimestamp(),
@@ -1080,6 +1099,12 @@ public final class Worker extends LoggingMain {
                 "action report result",
                 metadata.getOutputUploadStartTimestamp(),
                 metadata.getOutputUploadCompletedTimestamp());
+          }
+
+          void recordTiming(Context parent, String name, WorkerExecutedMetadata.Timing timing) {
+            if (timing.hasStart() && timing.hasEnd()) {
+              recordSpan(parented(parent, null), null, name, timing.getStart(), timing.getEnd());
+            }
           }
         };
 
@@ -1136,7 +1161,6 @@ public final class Worker extends LoggingMain {
     }
 
     String endpointName = configs.getWorker().getPublicName();
-    String hostName = InetAddress.getLocalHost().getHostName();
 
     context =
         new ShardWorkerContext(

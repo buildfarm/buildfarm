@@ -284,17 +284,17 @@ public class CFCLinkExecFileSystemTest {
             /* accessRecorder= */ null,
             fetchService,
             workerEventObserver);
+    WorkerExecutedMetadata.Builder timings = WorkerExecutedMetadata.newBuilder();
     efs.createExecDir(
-        "iteratorSkipOp",
-        directoriesIndex,
-        inputRootDigest,
-        command,
-        /* owner= */ null,
-        WorkerExecutedMetadata.newBuilder());
+        "iteratorSkipOp", directoriesIndex, inputRootDigest, command, /* owner= */ null, timings);
 
     // "a" matched the linked-directories pattern; it should have been linked via
     // putDirectory. If the constructor double-advance bug skipped "a", this fails.
     verify(cfc, times(1)).putDirectory(aDigest, directoriesIndex, fetchService);
+    assertThat(timings.getInputCasReads().hasStart()).isTrue();
+    assertThat(timings.getInputCasReads().hasEnd()).isTrue();
+    assertThat(timings.getInputFilesystemSetup().hasStart()).isTrue();
+    assertThat(timings.getInputFilesystemSetup().hasEnd()).isTrue();
     verifyNoMoreInteractions(workerEventObserver);
   }
 
