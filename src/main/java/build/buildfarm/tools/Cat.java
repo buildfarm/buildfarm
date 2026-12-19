@@ -58,6 +58,7 @@ import build.buildfarm.v1test.QueuedOperationMetadata;
 import build.buildfarm.v1test.StageInformation;
 import build.buildfarm.v1test.Tree;
 import build.buildfarm.v1test.WorkerExecutedMetadata;
+import build.buildfarm.v1test.WorkerExecution;
 import build.buildfarm.v1test.WorkerProfileMessage;
 import com.google.common.base.Stopwatch;
 import com.google.common.base.Strings;
@@ -881,6 +882,9 @@ class Cat implements Callable<Integer> {
     System.out.printf("%s slots used %d%n", stage.getName(), stage.getSlotsUsed());
     for (String operationName : stage.getOperationNamesList()) {
       System.out.printf("%s operation %s\n", stage.getName(), operationName);
+    }
+    for (WorkerExecution execution : stage.getExecutionsList()) {
+      System.out.printf("%s execution %s\n", stage.getName(), execution.getName());
     }
   }
 
