@@ -27,6 +27,7 @@ import build.bazel.remote.execution.v2.Command;
 import build.bazel.remote.execution.v2.Directory;
 import build.bazel.remote.execution.v2.DirectoryNode;
 import build.bazel.remote.execution.v2.FileNode;
+import build.bazel.remote.execution.v2.Platform;
 import build.buildfarm.cas.cfc.CASFileCache;
 import build.buildfarm.cas.cfc.CASFileCache.PathResult;
 import build.buildfarm.common.DigestUtil;
@@ -169,6 +170,7 @@ public class CFCLinkExecFileSystemTest {
             directoriesIndex,
             inputRootDigest,
             command,
+            Platform.getDefaultInstance(),
             /* owner= */ null,
             WorkerExecutedMetadata.newBuilder());
 
@@ -289,6 +291,7 @@ public class CFCLinkExecFileSystemTest {
         directoriesIndex,
         inputRootDigest,
         command,
+        Platform.getDefaultInstance(),
         /* owner= */ null,
         WorkerExecutedMetadata.newBuilder());
 

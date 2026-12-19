@@ -16,6 +16,7 @@ package build.buildfarm.worker;
 
 import build.bazel.remote.execution.v2.Command;
 import build.bazel.remote.execution.v2.Directory;
+import build.bazel.remote.execution.v2.Platform;
 import build.buildfarm.cas.ContentAddressableStorage;
 import build.buildfarm.common.InputStreamFactory;
 import build.buildfarm.v1test.Digest;
@@ -54,6 +55,7 @@ public interface ExecFileSystem extends InputStreamFactory {
       Map<build.bazel.remote.execution.v2.Digest, Directory> directoriesIndex,
       Digest inputRootDigest,
       Command command,
+      Platform platform,
       @Nullable UserPrincipal owner,
       WorkerExecutedMetadata.Builder workerExecutedMetadata)
       throws IOException, InterruptedException;

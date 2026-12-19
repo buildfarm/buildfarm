@@ -27,9 +27,12 @@ import build.bazel.remote.execution.v2.DigestFunction;
 import build.bazel.remote.execution.v2.Directory;
 import build.bazel.remote.execution.v2.DirectoryNode;
 import build.bazel.remote.execution.v2.FileNode;
+import build.bazel.remote.execution.v2.Platform;
+import build.bazel.remote.execution.v2.Platform.Property;
 import build.buildfarm.cas.cfc.CASFileCache;
 import build.buildfarm.cas.cfc.CASFileCache.PathResult;
 import build.buildfarm.common.DigestUtil;
+import build.buildfarm.common.ExecutionProperties;
 import build.buildfarm.common.io.Directories;
 import build.buildfarm.v1test.Digest;
 import build.buildfarm.v1test.WorkerExecutedMetadata;
@@ -242,7 +245,8 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
     return new DirectoryIterator(root, directoriesIndex, ignorePaths);
   }
 
-  private Set<String> linkedDirectories(
+  private static Set<String> linkedDirectories(
+      Iterable<Pattern> linkedInputDirectories,
       Map<build.bazel.remote.execution.v2.Digest, Directory> directoriesIndex,
       build.bazel.remote.execution.v2.Digest rootDigest,
       Set<String> ignorePaths) {
@@ -397,6 +401,16 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
     }
   }
 
+  private Iterable<Pattern> platformLinkedInputDirectories(Platform platform) {
+    ImmutableList.Builder builder = ImmutableList.builder();
+    for (Property property : platform.getPropertiesList()) {
+      if (property.getName().equals(ExecutionProperties.LINKED_INPUT_DIRECTORIES)) {
+        builder.add(Pattern.compile(property.getValue()));
+      }
+    }
+    return Iterables.concat(linkedInputDirectories, builder.build());
+  }
+
   private void createInputRoot(
       Map<build.bazel.remote.execution.v2.Digest, Directory> directoriesIndex,
       Digest inputRootDigest,
@@ -465,6 +479,7 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
       Map<build.bazel.remote.execution.v2.Digest, Directory> directoriesIndex,
       Digest inputRootDigest,
       Command command,
+      Platform platform,
       @Nullable UserPrincipal owner,
       WorkerExecutedMetadata.Builder workerExecutedMetadata)
       throws IOException, InterruptedException {
@@ -480,7 +495,10 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
             ? ImmutableSet.copyOf(
                 Iterables.transform(
                     linkedDirectories(
-                        directoriesIndex, DigestUtil.toDigest(inputRootDigest), ignorePaths),
+                        platformLinkedInputDirectories(platform),
+                        directoriesIndex,
+                        DigestUtil.toDigest(inputRootDigest),
+                        ignorePaths),
                     execDir::resolve))
             : ImmutableSet.of(); // does this work on windows with / separators?
     LinkExecFileVisitor visitor =

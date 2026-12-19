@@ -262,6 +262,7 @@ public class InputFetcher implements Runnable {
               directoriesIndex,
               inputRootDigest,
               queuedOperation.getCommand(),
+              queuedOperation.getAction().getPlatform(),
               owner,
               executionContext.workerExecutedMetadata);
     } catch (IOException e) {

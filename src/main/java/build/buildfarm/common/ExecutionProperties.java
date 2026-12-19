@@ -337,4 +337,11 @@ public class ExecutionProperties {
    *     market interactions
    */
   public static final String MAX_SHARES_SOLD = "maxSharesSold";
+
+  /**
+   * @field LINKED_INPUT_DIRECTORY
+   * @brief Regex String to supplement worker linkedInputDirectories configuration
+   * @details May be repeated
+   */
+  public static final String LINKED_INPUT_DIRECTORIES = "linkedInputDirectories";
 }
