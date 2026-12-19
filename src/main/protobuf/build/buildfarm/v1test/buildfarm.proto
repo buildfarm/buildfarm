@@ -673,12 +673,11 @@ message WorkerProfileMessage {
   // Current number of directory entries reported by the worker's local CAS.
   int64 cas_directory_entry_count = 2;
 
-  // Number of local-CAS entries evicted since the preceding profile read. This
-  // value is reset after it is read.
+  // Number of local-CAS entries evicted since the cache was created. Wraps to
+  // zero after reaching the maximum int32 value.
   int32 cas_evicted_entry_count = 5;
 
-  // Total size, in bytes, of local-CAS entries evicted since the preceding
-  // profile read. This value is reset after it is read.
+  // Total size, in bytes, of local-CAS entries evicted since the cache was created.
   int64 cas_evicted_entry_size = 6;
 
   // Whether the worker's local CAS is read-only.
