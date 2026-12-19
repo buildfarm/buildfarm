@@ -25,6 +25,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.io.ByteStreams.nullOutputStream;
+import static com.google.common.util.concurrent.Futures.addCallback;
 import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
 import static com.google.common.util.concurrent.Futures.immediateFuture;
 import static com.google.common.util.concurrent.Futures.transformAsync;
@@ -37,6 +38,7 @@ import static java.nio.file.StandardCopyOption.ATOMIC_MOVE;
 import static java.nio.file.StandardCopyOption.REPLACE_EXISTING;
 import static java.nio.file.StandardOpenOption.APPEND;
 import static java.nio.file.StandardOpenOption.CREATE;
+import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
 import static java.util.concurrent.TimeUnit.HOURS;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.MINUTES;
@@ -86,6 +88,7 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.hash.HashingOutputStream;
 import com.google.common.io.ByteStreams;
+import com.google.common.util.concurrent.FutureCallback;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
 import com.google.common.util.concurrent.UncheckedExecutionException;
@@ -130,6 +133,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -300,8 +304,8 @@ public abstract class CASFileCache implements ContentAddressableStorage {
       this.total = total;
     }
 
-    void complete() {
-      completed.incrementAndGet();
+    int complete() {
+      return completed.incrementAndGet();
     }
 
     String message() {
@@ -1484,20 +1488,57 @@ public abstract class CASFileCache implements ContentAddressableStorage {
       String contentType, List<Path> files, ExecutorService removeDirectoryService) {
     CacheLoadProgress progress = new CacheLoadProgress("Deleting " + contentType, files.size());
     log.log(Level.INFO, progress.message());
+    if (files.isEmpty()) {
+      return;
+    }
+
+    ScheduledExecutorService reporter =
+        newSingleThreadScheduledExecutor(
+            runnable -> {
+              Thread thread = new Thread(runnable, "CAS cleanup progress");
+              thread.setDaemon(true);
+              return thread;
+            });
+    AtomicInteger failures = new AtomicInteger();
+    Runnable report =
+        () -> log.log(Level.INFO, format("%s; %d failed", progress.message(), failures.get()));
+    reporter.scheduleAtFixedRate(report, 1, 1, MINUTES);
+    Runnable complete =
+        () -> {
+          if (progress.complete() == files.size()) {
+            reporter.shutdown();
+            report.run();
+          }
+        };
     for (Path path : files) {
       try {
         if (Files.isDirectory(path)) {
-          Directories.remove(path, fileStore, removeDirectoryService);
+          addCallback(
+              Directories.removeWithResult(path, fileStore, removeDirectoryService),
+              new FutureCallback<Void>() {
+                @Override
+                public void onSuccess(Void unused) {
+                  complete.run();
+                }
+
+                @Override
+                public void onFailure(Throwable failure) {
+                  failures.incrementAndGet();
+                  log.log(Level.SEVERE, "failure to delete CAS content: " + path, failure);
+                  complete.run();
+                }
+              },
+              directExecutor());
         } else {
           Files.delete(path);
+          complete.run();
         }
       } catch (Exception e) {
-        log.log(Level.SEVERE, "failure to delete CAS content: ", e);
-      } finally {
-        progress.complete();
+        failures.incrementAndGet();
+        log.log(Level.SEVERE, "failure to delete CAS content: " + path, e);
+        complete.run();
       }
     }
-    log.log(Level.INFO, progress.message());
   }
 
   @SuppressWarnings("unchecked")

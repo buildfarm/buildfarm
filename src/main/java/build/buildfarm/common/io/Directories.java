@@ -121,6 +121,16 @@ public final class Directories {
 
   public static ListenableFuture<Void> remove(
       Path path, FileStore fileStore, ExecutorService service) {
+    return removeAsync(path, fileStore, service, /* reportFailure= */ false);
+  }
+
+  public static ListenableFuture<Void> removeWithResult(
+      Path path, FileStore fileStore, ExecutorService service) {
+    return removeAsync(path, fileStore, service, /* reportFailure= */ true);
+  }
+
+  private static ListenableFuture<Void> removeAsync(
+      Path path, FileStore fileStore, ExecutorService service, boolean reportFailure) {
     String suffix = UUID.randomUUID().toString();
     Path filename = path.getFileName();
     String tmpFilename = filename + ".tmp." + suffix;
@@ -139,10 +149,13 @@ public final class Directories {
               try {
                 remove(tmpPath, fileStore);
               } catch (IOException e) {
+                if (reportFailure) {
+                  throw e;
+                }
                 log.log(Level.SEVERE, "error removing directory " + tmpPath, e);
               }
-            },
-            null);
+              return null;
+            });
   }
 
   public static void remove(Path directory, FileStore fileStore) throws IOException {
