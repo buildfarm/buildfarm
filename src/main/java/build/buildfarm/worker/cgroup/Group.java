@@ -81,12 +81,14 @@ public final class Group {
    *
    * <p>We also will un-do these in {@link #onShutdown()}
    */
-  private static final Set<String> REQUIRED_CGROUP_CONTROLLER_NAMES = Set.of("memory", "cpu");
+  // TODO: we should probably set these via configs from the established groups list
+  private static final Set<String> REQUIRED_CGROUP_CONTROLLER_NAMES = Set.of("memory", "cpu", "io");
 
   @Getter @Nullable private final String name;
   @Nullable private final Group parent;
   @Getter private final Cpu cpu;
   @Getter private final Mem mem;
+  @Getter private final IO io;
 
   private static CGroupVersion VERSION;
 
@@ -156,6 +158,7 @@ public final class Group {
     this.parent = parent;
     cpu = new Cpu(this);
     mem = new Mem(this);
+    io = new IO(this);
   }
 
   /**

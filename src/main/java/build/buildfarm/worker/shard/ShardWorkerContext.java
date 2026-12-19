@@ -70,6 +70,7 @@ import build.buildfarm.worker.WorkerContext;
 import build.buildfarm.worker.WorkerEventObserver;
 import build.buildfarm.worker.cgroup.Cpu;
 import build.buildfarm.worker.cgroup.Group;
+import build.buildfarm.worker.cgroup.IO;
 import build.buildfarm.worker.cgroup.Mem;
 import build.buildfarm.worker.resources.LocalResourceSet;
 import build.buildfarm.worker.resources.ResourceDecider;
@@ -1080,6 +1081,10 @@ class ShardWorkerContext implements WorkerContext {
         usedGroups.add(group.getMem().getControllerName());
       }
 
+      // short circuit io stats
+      startIo(group, owner, resources);
+      usedGroups.add(group.getIo().getControllerName());
+
       // Decide the CLI for running under cgroups
       if (!usedGroups.isEmpty()) {
         arguments.add(
@@ -1222,6 +1227,22 @@ class ShardWorkerContext implements WorkerContext {
 
       mem.setMemoryLimit(limits.mem.claimed);
       resources.add(mem);
+    } catch (IOException e) {
+      throw new RuntimeException(e);
+    }
+  }
+
+  private void startIo(
+      Group group, @Nullable UserPrincipal owner, ArrayList<IOResource> resources) {
+    try {
+      IO io = group.getIo();
+      io.start();
+      if (owner != null) {
+        // Associate cgroup ownership
+        io.setOwner(owner);
+      }
+
+      resources.add(io);
     } catch (IOException e) {
       throw new RuntimeException(e);
     }
