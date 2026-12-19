@@ -70,6 +70,9 @@ import org.jspecify.annotations.Nullable;
 
 @Log
 public class DirectoryEntryCFC extends CASFileCache {
+  // Keep the gauge in step with map membership without taking the cache or key locks here.
+  private AtomicLong directoryStorageCount;
+
   private final Cache<Digest, ListenableFuture<Boolean>> fetchers =
       CacheBuilder.newBuilder().build();
 
@@ -101,6 +104,31 @@ public class DirectoryEntryCFC extends CASFileCache {
         delegate,
         delegateSkipLoad,
         externalInputStreamFactory);
+    directoryStorageCount =
+        new AtomicLong(storage.keySet().stream().filter(key -> key.endsWith("_dir")).count());
+  }
+
+  @Override
+  public long directoryStorageCount() {
+    return directoryStorageCount.get();
+  }
+
+  @Override
+  protected Entry putStorageEntry(String key, Entry entry, boolean ifAbsent) {
+    Entry previous = super.putStorageEntry(key, entry, ifAbsent);
+    if (previous == null && key.endsWith("_dir")) {
+      directoryStorageCount.incrementAndGet();
+    }
+    return previous;
+  }
+
+  @Override
+  protected Entry removeStorageEntry(String key) {
+    Entry removed = super.removeStorageEntry(key);
+    if (removed != null && key.endsWith("_dir")) {
+      directoryStorageCount.decrementAndGet();
+    }
+    return removed;
   }
 
   private void computeDirectory(Path path, ImmutableList.Builder<Path> invalidDirectories) {
@@ -133,7 +161,7 @@ public class DirectoryEntryCFC extends CASFileCache {
           invalidDirectories.add(path);
         }
       } else {
-        storage.put(key, e);
+        putStorageEntry(key, e, /* ifAbsent= */ false);
         synchronized (this) {
           if (e.decrementReference(header)) {
             unreferencedEntryCount++;
