@@ -30,7 +30,7 @@ public final class Shard {
             .map(w -> w.getEndpoint())
             .collect(Collectors.toList());
     if (workers.isEmpty()) {
-      throw new IOException("no available workers");
+      throw new NoAvailableWorkersException();
     }
     int index = rand.nextInt(workers.size());
     return workers.get(index);
