@@ -26,6 +26,7 @@ import static org.mockito.Mockito.verifyNoMoreInteractions;
 import build.bazel.remote.execution.v2.Command;
 import build.bazel.remote.execution.v2.Directory;
 import build.bazel.remote.execution.v2.ExecuteResponse;
+import build.bazel.remote.execution.v2.Platform;
 import build.buildfarm.cas.cfc.PutDirectoryException;
 import build.buildfarm.common.Claim;
 import build.buildfarm.v1test.Digest;
@@ -96,6 +97,7 @@ public class InputFetcherTest {
               Map<build.bazel.remote.execution.v2.Digest, Directory> directoriesIndex,
               Digest inputRootDigest,
               Command command,
+              Platform platform,
               UserPrincipal owner,
               WorkerExecutedMetadata.Builder workerExecutedMetadata)
               throws IOException {

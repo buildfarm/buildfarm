@@ -860,11 +860,18 @@ class ShardWorkerContext implements WorkerContext {
       Map<build.bazel.remote.execution.v2.Digest, Directory> directoriesIndex,
       Digest inputRootDigest,
       Command command,
+      Platform platform,
       @Nullable UserPrincipal owner,
       WorkerExecutedMetadata.Builder workerExecutedMetadata)
       throws IOException, InterruptedException {
     return execFileSystem.createExecDir(
-        operationName, directoriesIndex, inputRootDigest, command, owner, workerExecutedMetadata);
+        operationName,
+        directoriesIndex,
+        inputRootDigest,
+        command,
+        platform,
+        owner,
+        workerExecutedMetadata);
   }
 
   // might want to split for removeDirectory and decrement references to avoid removing for streamed
