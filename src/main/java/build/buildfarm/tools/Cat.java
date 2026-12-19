@@ -73,6 +73,7 @@ import com.google.protobuf.ByteString;
 import com.google.protobuf.Duration;
 import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.Message;
+import com.google.protobuf.Timestamp;
 import com.google.protobuf.util.Durations;
 import com.google.protobuf.util.Timestamps;
 import com.google.rpc.Code;
@@ -86,6 +87,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.PrintStream;
+import java.math.BigDecimal;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -135,7 +137,7 @@ class Cat implements Callable<Integer> {
     return new IndentStream(0, System.out);
   }
 
-  private static class IndentStream {
+  static class IndentStream {
     private final int level;
     private final PrintStream out;
 
@@ -308,42 +310,82 @@ class Cat implements Callable<Integer> {
     if (!metadata.getWorker().isEmpty()) {
       out.format("Worker: %s", metadata.getWorker());
     }
-    // TODO switch to spans/stalls
+    Timestamp workerStart =
+        metadata.hasWorkerStartTimestamp() ? metadata.getWorkerStartTimestamp() : null;
+    Timestamp totalStart =
+        metadata.hasQueuedTimestamp() ? metadata.getQueuedTimestamp() : workerStart;
+    String totalLabel = metadata.hasQueuedTimestamp() ? "total" : "total since worker start";
     if (metadata.hasQueuedTimestamp()) {
       out.format("Queued At: %s", Timestamps.toString(metadata.getQueuedTimestamp()));
     }
     if (metadata.hasWorkerStartTimestamp()) {
-      out.format("Worker Start: %s", Timestamps.toString(metadata.getWorkerStartTimestamp()));
+      printExecutionTimestamp(
+          out, "Worker Start", metadata.getWorkerStartTimestamp(), null, totalStart, totalLabel);
     }
     if (metadata.hasInputFetchStartTimestamp()) {
-      out.format(
-          "Input Fetch Start: %s", Timestamps.toString(metadata.getInputFetchStartTimestamp()));
+      printExecutionTimestamp(
+          out,
+          "Input Fetch Start",
+          metadata.getInputFetchStartTimestamp(),
+          null,
+          totalStart,
+          totalLabel);
     }
     if (metadata.hasInputFetchCompletedTimestamp()) {
-      out.format(
-          "Input Fetch Completed: %s",
-          Timestamps.toString(metadata.getInputFetchCompletedTimestamp()));
+      printExecutionTimestamp(
+          out,
+          "Input Fetch Completed",
+          metadata.getInputFetchCompletedTimestamp(),
+          metadata.hasInputFetchStartTimestamp() ? metadata.getInputFetchStartTimestamp() : null,
+          totalStart,
+          totalLabel);
     }
     if (metadata.hasExecutionStartTimestamp()) {
-      out.format("Execution Start: %s", Timestamps.toString(metadata.getExecutionStartTimestamp()));
+      printExecutionTimestamp(
+          out,
+          "Execution Start",
+          metadata.getExecutionStartTimestamp(),
+          null,
+          totalStart,
+          totalLabel);
     }
     if (metadata.hasExecutionCompletedTimestamp()) {
-      out.format(
-          "Execution Completed: %s",
-          Timestamps.toString(metadata.getExecutionCompletedTimestamp()));
+      printExecutionTimestamp(
+          out,
+          "Execution Completed",
+          metadata.getExecutionCompletedTimestamp(),
+          metadata.hasExecutionStartTimestamp() ? metadata.getExecutionStartTimestamp() : null,
+          totalStart,
+          totalLabel);
     }
     if (metadata.hasOutputUploadStartTimestamp()) {
-      out.format(
-          "Output Upload Start: %s", Timestamps.toString(metadata.getOutputUploadStartTimestamp()));
+      printExecutionTimestamp(
+          out,
+          "Output Upload Start",
+          metadata.getOutputUploadStartTimestamp(),
+          null,
+          totalStart,
+          totalLabel);
     }
     if (metadata.hasOutputUploadCompletedTimestamp()) {
-      out.format(
-          "Output Upload Completed: %s",
-          Timestamps.toString(metadata.getOutputUploadCompletedTimestamp()));
+      printExecutionTimestamp(
+          out,
+          "Output Upload Completed",
+          metadata.getOutputUploadCompletedTimestamp(),
+          metadata.hasOutputUploadStartTimestamp()
+              ? metadata.getOutputUploadStartTimestamp()
+              : null,
+          totalStart,
+          totalLabel);
     }
     if (metadata.hasWorkerCompletedTimestamp()) {
-      out.format(
-          "Worker Completed: " + Timestamps.toString(metadata.getWorkerCompletedTimestamp()));
+      printExecutionTimestamp(
+          out,
+          "Worker Completed",
+          metadata.getWorkerCompletedTimestamp(),
+          workerStart,
+          totalStart,
+          totalLabel);
     }
     if (metadata.getAuxiliaryMetadataCount() > 0) {
       out.println("Auxiliary Metadata:");
@@ -360,6 +402,49 @@ class Cat implements Callable<Integer> {
         }
       }
     }
+  }
+
+  private static void printExecutionTimestamp(
+      IndentStream out,
+      String label,
+      Timestamp timestamp,
+      Timestamp stageStart,
+      Timestamp totalStart,
+      String totalLabel) {
+    StringBuilder line =
+        new StringBuilder(label).append(": ").append(Timestamps.toString(timestamp));
+    if (stageStart != null && Timestamps.compare(stageStart, timestamp) <= 0) {
+      line.append(" | stage: ").append(humanDuration(Timestamps.between(stageStart, timestamp)));
+    }
+    if (totalStart != null && Timestamps.compare(totalStart, timestamp) <= 0) {
+      line.append(" | ")
+          .append(totalLabel)
+          .append(": ")
+          .append(humanDuration(Timestamps.between(totalStart, timestamp)));
+    }
+    out.println(line.toString());
+  }
+
+  private static String humanDuration(Duration duration) {
+    long seconds = duration.getSeconds();
+    int nanos = duration.getNanos();
+    if (seconds == 0) {
+      if (nanos == 0) {
+        return "0s";
+      }
+      if (nanos >= 1_000_000) {
+        return BigDecimal.valueOf(nanos, 6).stripTrailingZeros().toPlainString() + "ms";
+      }
+      if (nanos >= 1_000) {
+        return BigDecimal.valueOf(nanos, 3).stripTrailingZeros().toPlainString() + "us";
+      }
+      return nanos + "ns";
+    }
+    String hours = seconds >= 3600 ? seconds / 3600 + "h " : "";
+    String minutes = seconds >= 60 ? seconds / 60 % 60 + "m " : "";
+    return hours
+        + minutes
+        + Durations.toString(duration.toBuilder().setSeconds(seconds % 60).build());
   }
 
   private static void printFindMissing(
@@ -715,8 +800,14 @@ class Cat implements Callable<Integer> {
         .build();
   }
 
-  private static void printOperation(Operation operation, IndentStream out) {
+  static void printOperation(Operation operation, IndentStream out) {
     out.println("Operation: " + operation.getName());
+    if (!operation.getDone()
+        && !operation.hasMetadata()
+        && operation.getResultCase() == Operation.ResultCase.RESULT_NOT_SET) {
+      out.push().println("Keepalive");
+      return;
+    }
     if (operation.getDone()) {
       out.println("Done");
     }
@@ -746,9 +837,15 @@ class Cat implements Callable<Integer> {
             executeEntryMetadata(
                 executeEntry, ExecutionStage.Value.QUEUED); // latest we can know about here
         requestMetadata = executeEntry.getRequestMetadata();
-      } else {
+      } else if (operation.getMetadata().is(ExecuteOperationMetadata.class)) {
         metadata = operation.getMetadata().unpack(ExecuteOperationMetadata.class);
         requestMetadata = null;
+      } else {
+        metadata = null;
+        requestMetadata = null;
+        if (operation.hasMetadata()) {
+          out.push().println("UNKNOWN METADATA TYPE: " + operation.getMetadata().getTypeUrl());
+        }
       }
       if (metadata != null) {
         printExecutedActionMetadata(metadata.getPartialExecutionMetadata(), out.push());
@@ -767,7 +864,9 @@ class Cat implements Callable<Integer> {
         printRequestMetadata(requestMetadata, out);
       }
     } catch (InvalidProtocolBufferException e) {
-      out.push().println("  UNKNOWN TYPE: " + e.getMessage());
+      out.push()
+          .println(
+              "INVALID METADATA (" + operation.getMetadata().getTypeUrl() + "): " + e.getMessage());
     }
     if (operation.getDone()) {
       switch (operation.getResultCase()) {
