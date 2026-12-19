@@ -6,7 +6,7 @@ module(
 )
 
 # renovate: datasource=maven depName=io.grpc:grpc-bom versioning=maven
-GRPC_MAVEN_VERSION = "1.84.0"
+GRPC_MAVEN_VERSION = "1.86.0"
 
 # renovate: datasource=github-releases depName=grpc/grpc-java versioning=semver
 GRPC_JAVA_VERSION = "1.85.0"
