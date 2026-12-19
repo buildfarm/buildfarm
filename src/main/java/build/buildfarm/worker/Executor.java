@@ -761,7 +761,11 @@ public class Executor {
     for (; ; ) {
       long nsElapsed = System.nanoTime() - nsStart;
       long nsWait = nsTimeout - nsElapsed;
-      if (marketExecution || order.balance() != 0) {
+      if (cpuLease.amount() != shares) {
+        // only wait if we're accurate to the share count
+        // but permit process exit to bail out of the buy loop
+        nsWait = 0;
+      } else if (marketExecution || order.balance() != 0) {
         nsWait = Math.min(nsWait, SAMPLE_NANOS);
       }
       if (process.waitFor(nsWait, TimeUnit.NANOSECONDS)) {
@@ -793,7 +797,9 @@ public class Executor {
         marketExecution = false;
         // and issue a buy order for the current limit
         order.cancel();
-        order = workerContext.market().buy(shareLimit - shares, cpuLease::accumulate);
+        // order is synchronized at 0, use cpuLease to identify the current share ownership
+        // fallthrough will identify the last distance from effective to current
+        order = workerContext.market().buy(shareLimit - cpuLease.amount(), cpuLease::accumulate);
       }
 
       // we _had_ these shares effective for the last sample
@@ -809,22 +815,22 @@ public class Executor {
         resource.setCpu(shares * 100);
       }
 
+      Map<String, Long> sample = resource.sample();
+      long nrPeriods = sample.get(SAMPLE_CPU_NR_PERIODS);
+      long usCpuUsed = sample.get(SAMPLE_CPU_USAGE_USEC);
+      long usCpuThrottled = sample.get(SAMPLE_CPU_THROTTLED_USEC);
+      CPUUsageState usage = new CPUUsageState(nsElapsed, nrPeriods, usCpuUsed, usCpuThrottled);
+
       if (marketExecution) {
-        Map<String, Long> sample = resource.sample();
-        long nrPeriods = sample.get(SAMPLE_CPU_NR_PERIODS);
-        long usCpuUsed = sample.get(SAMPLE_CPU_USAGE_USEC);
-        long usCpuThrottled = sample.get(SAMPLE_CPU_THROTTLED_USEC);
-        CPUUsageState usage = new CPUUsageState(nsElapsed, nrPeriods, usCpuUsed, usCpuThrottled);
-
         shares = engageMarket(currentShares, effectiveShares, resource, cpuLease, usage, lastUsage);
-
-        long deltaNrPeriods = usage.nrPeriods() - lastUsage.nrPeriods();
-        if (deltaNrPeriods > 0) {
-          periodShares += effectiveShares * deltaNrPeriods;
-        }
-
-        lastUsage = usage;
       }
+
+      long deltaNrPeriods = usage.nrPeriods() - lastUsage.nrPeriods();
+      if (deltaNrPeriods > 0) {
+        periodShares += effectiveShares * deltaNrPeriods;
+      }
+
+      lastUsage = usage;
     }
   }
 
