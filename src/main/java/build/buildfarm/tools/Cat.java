@@ -90,6 +90,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
@@ -297,8 +298,10 @@ class Cat implements Callable<Integer> {
       }
     }
     if (metadata.getUsageCount() > 0) {
-      for (Map.Entry<String, Long> usage : metadata.getUsageMap().entrySet()) {
-        out.push().format("%s: %d", usage.getKey(), usage.getValue());
+      out.println("Usage:");
+      IndentStream usageOut = out.push();
+      for (Map.Entry<String, Long> usage : new TreeMap<>(metadata.getUsageMap()).entrySet()) {
+        usageOut.format("%s: %d", usage.getKey(), usage.getValue());
       }
     }
   }
