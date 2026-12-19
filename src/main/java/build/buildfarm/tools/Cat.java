@@ -222,6 +222,9 @@ class Cat implements Callable<Integer> {
     for (String outputDirectory : command.getOutputDirectoriesList()) {
       out.format("OutputDirectory: %s", outputDirectory);
     }
+    for (String outputPath : command.getOutputPathsList()) {
+      out.format("OutputPath: %s", outputPath);
+    }
     out.format("Arguments: ('%s')", String.join("', '", command.getArgumentsList()));
     if (!command.getEnvironmentVariablesList().isEmpty()) {
       out.println("Environment Variables:");
