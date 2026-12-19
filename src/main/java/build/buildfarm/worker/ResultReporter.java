@@ -206,7 +206,11 @@ class ResultReporter implements Runnable {
         if (blocklist) {
           workerContext.blocklistAction(actionDigest.getHash());
         } else {
-          workerContext.putActionResult(actionKey, executeResponse.getResult());
+          workerContext.putActionResult(
+              actionKey,
+              executeResponse.getResult().toBuilder()
+                  .setExecutionMetadata(ExecutedActionMetadata.getDefaultInstance())
+                  .build());
         }
       } catch (IOException e) {
         log.log(
