@@ -8,6 +8,7 @@ on:
 env:
   CHART_NAME: buildfarm
   CHART_ROOT: ${{ github.workspace }}/kubernetes/helm-charts/buildfarm
+  GHCR_HOST: ghcr.io
   GHCR_REPO: ghcr.io/${{ github.repository_owner }}
 
 permissions:
@@ -49,7 +50,7 @@ jobs:
         set -e
         echo ${{ secrets.GITHUB_TOKEN }} | \
           helm registry \
-            login "${GHCR_REPO}" \
+            login "${GHCR_HOST}" \
             --username "${{ github.repository_owner }}" \
             --password-stdin
         set -ex
