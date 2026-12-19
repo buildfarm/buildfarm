@@ -24,7 +24,10 @@ import build.buildfarm.v1test.Digest;
 import build.buildfarm.v1test.WorkerExecutedMetadata;
 import build.buildfarm.worker.ExecFileSystem;
 import build.buildfarm.worker.FuseCAS;
+import build.buildfarm.worker.WorkerTimings;
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.protobuf.Timestamp;
+import com.google.protobuf.util.Timestamps;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Path;
@@ -91,7 +94,9 @@ class FuseExecFileSystem implements ExecFileSystem {
       WorkerExecutedMetadata.Builder workerExecutedMetadata)
       throws IOException, InterruptedException {
     // FIXME insist that the FUSE perform permission checks against the owner
+    Timestamp start = Timestamps.now();
     fuseCAS.createInputRoot(operationName, inputRootDigest);
+    WorkerTimings.recordFilesystemSetup(workerExecutedMetadata, start);
     return root.resolve(operationName);
   }
 

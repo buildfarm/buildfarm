@@ -793,6 +793,11 @@ message Digest {
 }
 
 message WorkerExecutedMetadata {
+  message Timing {
+    google.protobuf.Timestamp start = 1;
+    google.protobuf.Timestamp end = 2;
+  }
+
   int64 fetched_bytes = 1;
 
   repeated string linked_input_directories = 2;
@@ -801,4 +806,11 @@ message WorkerExecutedMetadata {
   // by an execution during worker processing. May include cpu, io, ram with
   // descriptive prefixes.
   map<string, int64> usage = 3;
+
+  Timing queued_operation_retrieval = 4;
+  // Wall-clock envelopes (first start to last finish); they can overlap.
+  Timing input_cas_reads = 5;
+  Timing input_filesystem_setup = 6;
+  Timing execution_slot_wait = 7;
+  Timing execution_queue_handoff = 8;
 }

@@ -43,6 +43,8 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.protobuf.Timestamp;
+import com.google.protobuf.util.Timestamps;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.FileStore;
@@ -184,36 +186,45 @@ public class CFCExecFileSystem implements ExecFileSystem {
     return fileCache.newInput(compressor, digest, offset);
   }
 
-  protected ListenableFuture<Void> putSymlink(Path symlinkPath, String target) {
+  protected ListenableFuture<Void> putSymlink(
+      Path symlinkPath, String target, WorkerExecutedMetadata.Builder metadata) {
     Path relativeTargetPath = symlinkPath.getFileSystem().getPath(target);
     // FIXME check that this makes any sense - not sure why we want to use getFileSytem() here...
     checkState(allowSymlinkTargetAbsolute || !relativeTargetPath.isAbsolute());
     return listeningDecorator(fetchService)
         .submit(
             () -> {
+              Timestamp start = Timestamps.now();
               Files.createSymbolicLink(symlinkPath, relativeTargetPath);
+              WorkerTimings.recordFilesystemSetup(metadata, start);
               return null;
             });
   }
 
   @SuppressWarnings("ConstantConditions")
-  private ListenableFuture<PathResult> put(Digest digest, Path path, boolean isExecutable) {
+  private ListenableFuture<PathResult> put(
+      Digest digest, Path path, boolean isExecutable, WorkerExecutedMetadata.Builder metadata) {
     if (digest.getSize() == 0) {
       return listeningDecorator(fetchService)
           .submit(
               () -> {
+                Timestamp start = Timestamps.now();
                 Files.createFile(path);
+                WorkerTimings.recordFilesystemSetup(metadata, start);
                 // ignore executable
                 return new PathResult(path, false);
               });
     }
     String key = fileCache.getKey(digest, isExecutable);
     return transformAsync(
-        fileCache.put(digest, isExecutable, fetchService),
+        WorkerTimings.timeCasRead(
+            metadata, () -> fileCache.put(digest, isExecutable, fetchService)),
         pathResult -> {
           if (digest.getSize() != 0) {
             try {
+              Timestamp start = Timestamps.now();
               Files.copy(pathResult.path(), path);
+              WorkerTimings.recordFilesystemSetup(metadata, start);
             } catch (IOException e) {
               return immediateFailedFuture(e);
             } finally {
@@ -226,9 +237,13 @@ public class CFCExecFileSystem implements ExecFileSystem {
   }
 
   private ListenableFuture<PathResult> catchingPut(
-      Digest digest, Path root, Path path, boolean isExecutable) {
+      Digest digest,
+      Path root,
+      Path path,
+      boolean isExecutable,
+      WorkerExecutedMetadata.Builder metadata) {
     return catching(
-        put(digest, path, isExecutable),
+        put(digest, path, isExecutable, metadata),
         e -> new ViolationException(digest, root.relativize(path), isExecutable, e));
   }
 
@@ -312,13 +327,13 @@ public class CFCExecFileSystem implements ExecFileSystem {
       boolean terminate = false;
       if (attrs.isSymbolicLink()) {
         ExecSymlinkAttributes symlinkAttrs = (ExecSymlinkAttributes) attrs;
-        populate = putSymlink(file, symlinkAttrs.target());
+        populate = putSymlink(file, symlinkAttrs.target(), workerExecutedMetadata);
       } else if (attrs.isRegularFile()) {
         Digest digest = (Digest) attrs.fileKey();
         ExecFileAttributes fileAttrs = (ExecFileAttributes) attrs;
         populate =
             transform(
-                catchingPut(digest, root, file, fileAttrs.isExecutable()),
+                catchingPut(digest, root, file, fileAttrs.isExecutable(), workerExecutedMetadata),
                 pathResult -> {
                   if (pathResult.isMissed()) {
                     fetchedBytes(digest.getSize());
@@ -349,6 +364,7 @@ public class CFCExecFileSystem implements ExecFileSystem {
       @Nullable UserPrincipal owner,
       WorkerExecutedMetadata.Builder workerExecutedMetadata)
       throws IOException, InterruptedException {
+    Timestamp setupStart = Timestamps.now();
     OutputDirectory outputDirectory = createOutputDirectory(command);
 
     Path execDir = root.resolve(operationName);
@@ -358,6 +374,7 @@ public class CFCExecFileSystem implements ExecFileSystem {
     ExecTree execTree = new ExecTree(directoriesIndex);
     ExecFileVisitor visitor = new ExecFileVisitor(workerExecutedMetadata);
     execTree.walk(execDir, inputRootDigest, visitor);
+    WorkerTimings.recordFilesystemSetup(workerExecutedMetadata, setupStart);
 
     // TODO refactor into single future that produces all exceptions in a list
     Iterable<ListenableFuture<Void>> fetchedFutures = visitor.futures();
@@ -402,6 +419,7 @@ public class CFCExecFileSystem implements ExecFileSystem {
     }
 
     log.log(Level.FINER, operationName + " stamping output directories");
+    setupStart = Timestamps.now();
     boolean stamped = false;
     try {
       outputDirectory.stamp(execDir);
@@ -414,6 +432,7 @@ public class CFCExecFileSystem implements ExecFileSystem {
     if (owner != null) {
       Directories.setAllOwner(execDir, owner);
     }
+    WorkerTimings.recordFilesystemSetup(workerExecutedMetadata, setupStart);
     return execDir;
   }
 

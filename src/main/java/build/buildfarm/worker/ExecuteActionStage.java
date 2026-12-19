@@ -15,6 +15,7 @@
 package build.buildfarm.worker;
 
 import build.buildfarm.worker.resources.ResourceLimits;
+import com.google.protobuf.util.Timestamps;
 import io.prometheus.client.Histogram;
 import java.io.IOException;
 import java.util.Map;
@@ -85,6 +86,14 @@ public class ExecuteActionStage extends PipelineStage {
       while (!isClosed() && !output.isClosed()) {
         ExecutionContext context = queue.poll(IDLE_STAGE_CLOSED_MS, IDLE_STAGE_CLOSED_UNIT);
         if (context != null) {
+          synchronized (context.workerExecutedMetadata) {
+            // End the handoff here if the consumer wins the race with the queue producer.
+            build.buildfarm.v1test.WorkerExecutedMetadata.Timing.Builder handoff =
+                context.workerExecutedMetadata.getExecutionQueueHandoffBuilder();
+            if (handoff.hasStart() && !handoff.hasEnd()) {
+              handoff.setEnd(Timestamps.now());
+            }
+          }
           return context;
         }
       }
@@ -152,8 +161,16 @@ public class ExecuteActionStage extends PipelineStage {
 
   @Override
   void put(ExecutionContext executionContext) throws InterruptedException {
+    build.buildfarm.v1test.WorkerExecutedMetadata.Timing.Builder handoff =
+        executionContext.workerExecutedMetadata.getExecutionQueueHandoffBuilder();
+    handoff.setStart(Timestamps.now());
     while (!isClosed() && !output.isClosed()) {
       if (queue.offer(executionContext, IDLE_STAGE_CLOSED_MS, IDLE_STAGE_CLOSED_UNIT)) {
+        synchronized (executionContext.workerExecutedMetadata) {
+          if (!handoff.hasEnd()) {
+            handoff.setEnd(Timestamps.now());
+          }
+        }
         return;
       }
     }
