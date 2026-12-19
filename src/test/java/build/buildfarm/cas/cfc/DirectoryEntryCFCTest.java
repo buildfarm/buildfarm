@@ -180,11 +180,36 @@ class DirectoryEntryCFCTest {
           ImmutableList.of(DigestUtil.toDigest(digest)),
           DIGEST_UTIL.getDigestFunction());
       Entry entry = storage.remove(fileCache.getDirectoryKey(digest));
+      assertThat(fileCache.getEvictedCount()).isEqualTo(0);
       getInterruptiblyOrIOException(fileCache.dischargeEntryFuture(entry, synchronous));
+      assertThat(fileCache.getEvictedCount()).isEqualTo(1);
+      long evictedSize = fileCache.getEvictedSize();
+      assertThat(evictedSize).isGreaterThan(0);
+      assertThat(fileCache.getEvictedCount()).isEqualTo(1);
+      assertThat(fileCache.getEvictedSize()).isEqualTo(evictedSize);
       Directories.remove(path, Files.getFileStore(root));
       Path refetched =
           getInterruptiblyOrIOException(fileCache.putDirectory(digest, index, synchronous)).path();
       assertThat(Files.readAllBytes(refetched.resolve("file"))).isEqualTo(content.toByteArray());
+
+      // Start one below the rollover boundary rather than evicting billions of entries.
+      java.lang.reflect.Field counter = CASFileCache.class.getDeclaredField("removedEntryCount");
+      counter.setAccessible(true);
+      counter.setInt(fileCache, Integer.MAX_VALUE - 1);
+      for (int expected : new int[] {Integer.MAX_VALUE, 0}) {
+        fileCache.decrementReferences(
+            ImmutableList.of(),
+            ImmutableList.of(DigestUtil.toDigest(digest)),
+            DIGEST_UTIL.getDigestFunction());
+        entry = storage.remove(fileCache.getDirectoryKey(digest));
+        getInterruptiblyOrIOException(fileCache.dischargeEntryFuture(entry, synchronous));
+        assertThat(fileCache.getEvictedCount()).isEqualTo(expected);
+        Directories.remove(refetched, Files.getFileStore(root));
+        refetched =
+            getInterruptiblyOrIOException(fileCache.putDirectory(digest, index, synchronous))
+                .path();
+      }
+      assertThat(fileCache.getEvictedSize()).isEqualTo(3 * evictedSize);
     } finally {
       synchronous.shutdown();
     }
@@ -571,6 +596,8 @@ class DirectoryEntryCFCTest {
     }
 
     assertThat(fileCache.size()).isEqualTo(0);
+    assertThat(fileCache.getEvictedCount()).isEqualTo(0);
+    assertThat(fileCache.getEvictedSize()).isEqualTo(0);
   }
 
   @Test

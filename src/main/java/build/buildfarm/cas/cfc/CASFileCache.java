@@ -270,15 +270,11 @@ public abstract class CASFileCache implements ContentAddressableStorage {
   }
 
   public synchronized int getEvictedCount() {
-    int count = removedEntryCount;
-    removedEntryCount = 0;
-    return count;
+    return removedEntryCount;
   }
 
   public synchronized long getEvictedSize() {
-    long size = removedEntrySize;
-    removedEntrySize = 0;
-    return size;
+    return removedEntrySize;
   }
 
   public record CacheScanResults(
@@ -1755,10 +1751,13 @@ public abstract class CASFileCache implements ContentAddressableStorage {
   }
 
   protected synchronized void discharge(String key, long size) {
-    long diskSize = estimateSizeOnDisk(size, blockSize, /* isHardlink= */ false);
-    sizeInBytes -= diskSize;
-    removedEntryCount++;
-    removedEntrySize += diskSize;
+    sizeInBytes -= estimateSizeOnDisk(size, blockSize, /* isHardlink= */ false);
+  }
+
+  private synchronized void evict(Entry entry) {
+    discharge(entry.key, entry.size);
+    removedEntryCount = removedEntryCount == Integer.MAX_VALUE ? 0 : removedEntryCount + 1;
+    removedEntrySize += estimateSizeOnDisk(entry.size, blockSize, /* isHardlink= */ false);
   }
 
   @GuardedBy("this")
@@ -1865,7 +1864,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
   protected ListenableFuture<Entry> dischargeEntryFuture(Entry entry, ExecutorService service) {
     List<ListenableFuture<Void>> directoryExpirationFutures =
         unlinkAndExpireDirectories(entry, service);
-    discharge(entry.key, entry.size);
+    evict(entry);
     return whenAllComplete(directoryExpirationFutures)
         .call(
             () -> {
@@ -1923,7 +1922,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
       } while (!directoryExpirationFuture.isDone());
     }
     // only discharge after all the directories are gone, or their removal failed
-    discharge(entry.key, entry.size);
+    evict(entry);
     if (expirationException != null) {
       throw expirationException;
     }
