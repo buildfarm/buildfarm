@@ -290,7 +290,9 @@ public class InputFetcher implements Runnable {
             .addAllArguments(Iterables.skip(queuedOperation.getCommand().getArgumentsList(), 1))
             .build();
 
-    executedAction.setInputFetchCompletedTimestamp(Timestamps.now());
+    executedAction
+        .setInputFetchCompletedTimestamp(Timestamps.now())
+        .addAuxiliaryMetadata(Any.pack(executionContext.workerExecutedMetadata.build()));
     putOperation();
 
     // we are now responsible for destroying the exec dir if anything goes wrong

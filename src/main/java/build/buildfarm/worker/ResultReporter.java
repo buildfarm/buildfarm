@@ -150,6 +150,7 @@ class ResultReporter implements Runnable {
             .getExecuteOperationMetadataBuilder()
             .getPartialExecutionMetadataBuilder()
             .setOutputUploadStartTimestamp(Timestamps.now())
+            .clearAuxiliaryMetadata() // might not be desirable if we want to keep anything else
             .addAuxiliaryMetadata(Any.pack(executionContext.workerExecutedMetadata.build()));
     putOperation(executionContext);
 
