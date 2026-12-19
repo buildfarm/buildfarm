@@ -283,11 +283,13 @@ public interface Backplane {
   /**
    * @brief Acquire an execution to merge for an action
    * @details Prevent any further merges of the actionKey with executions.
+   * @param toolInvocationId The toolInvocationId to add the execution to if found.
    * @param actionKey The source action identifier.
    * @return An execution if the actionKey has an association, null otherwise.
    * @note Suggested return identifier: execution.
    */
-  @Nullable Operation mergeExecution(ActionKey actionKey) throws IOException;
+  @Nullable Operation mergeExecution(String toolInvocationId, ActionKey actionKey)
+      throws IOException;
 
   /**
    * @brief Remove actionKey execution merge association.
