@@ -35,6 +35,7 @@ import java.util.concurrent.Semaphore;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
+import javax.annotation.concurrent.GuardedBy;
 import org.apache.commons.lang3.StringUtils;
 import org.jspecify.annotations.Nullable;
 
@@ -64,7 +65,9 @@ public class LocalResourceSetUtils {
   private record PoolLease(String name, List<Object> claims, Claim.Stage stage) {}
 
   public static final class LocalResourceSetClaim implements Claim {
+    @GuardedBy("this")
     private final List<Lease> leases;
+
     private final List<PoolLease> pools;
     private final LocalResourceSet resourceSet;
 
@@ -74,11 +77,11 @@ public class LocalResourceSetUtils {
       this.resourceSet = resourceSet;
     }
 
-    public void add(Lease lease) {
+    public synchronized void add(Lease lease) {
       leases.add(lease);
     }
 
-    public Lease get(String name) {
+    public synchronized Lease get(String name) {
       // O(n), use sparingly
       for (Lease lease : leases) {
         if (lease.name().equals(name)) {
@@ -89,7 +92,7 @@ public class LocalResourceSetUtils {
     }
 
     @Override
-    public Iterable<build.buildfarm.v1test.Resource> resources() {
+    public synchronized Iterable<build.buildfarm.v1test.Resource> resources() {
       return leases.stream().map(Claim.Lease::toResource).collect(Collectors.toList());
     }
 
