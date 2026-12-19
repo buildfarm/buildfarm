@@ -1,6 +1,7 @@
 load("@rules_java//java:java_binary.bzl", "java_binary")
 load("@rules_java//java:java_library.bzl", "java_library")
 load("@rules_java//java:java_plugin.bzl", "java_plugin")
+load("@rules_java//java:java_test.bzl", "java_test")
 
 java_binary(
     name = "bf-mount",
@@ -176,17 +177,12 @@ java_binary(
     ],
 )
 
-java_binary(
-    name = "bf-cat",
+java_library(
+    name = "cat",
     srcs = [
         "Cat.java",
         "CliConstants.java",
     ],
-    data = [
-        "//examples:example_properties",
-    ],
-    main_class = "build.buildfarm.tools.Cat",
-    visibility = ["//visibility:public"],
     deps = [
         "//src/main/java/build/buildfarm/common",
         "//src/main/java/build/buildfarm/common/grpc",
@@ -207,6 +203,30 @@ java_binary(
         "@buildfarm_maven//:io_grpc_grpc_stub",
         "@buildfarm_maven//:org_slf4j_slf4j_simple",
         "@googleapis//google/rpc:rpc_java_proto",
+    ],
+)
+
+java_binary(
+    name = "bf-cat",
+    data = ["//examples:example_properties"],
+    main_class = "build.buildfarm.tools.Cat",
+    visibility = ["//visibility:public"],
+    runtime_deps = [":cat"],
+)
+
+java_test(
+    name = "cat_test",
+    size = "small",
+    srcs = ["CatTest.java"],
+    test_class = "build.buildfarm.tools.CatTest",
+    deps = [
+        ":cat",
+        "@buildfarm_maven//:com_google_protobuf_protobuf_java",
+        "@buildfarm_maven//:com_google_truth_truth",
+        "@buildfarm_maven//:junit_junit",
+        "@googleapis//google/longrunning:longrunning_java_proto",
+        "@googleapis//google/rpc:rpc_java_proto",
+        "@remoteapis//build/bazel/remote/execution/v2:remote_execution_java_proto",
     ],
 )
 
