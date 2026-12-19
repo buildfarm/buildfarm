@@ -63,6 +63,7 @@ import build.buildfarm.v1test.WorkerChange;
 import build.buildfarm.v1test.WorkerType;
 import build.buildfarm.worker.resources.LocalResourceSet;
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Strings;
 import com.google.common.base.Suppliers;
 import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableList;
@@ -1174,8 +1175,16 @@ public class RedisShardBackplane implements Backplane {
 
   @SuppressWarnings("ConstantConditions")
   @Override
-  public @Nullable Operation mergeExecution(ActionKey actionKey) throws IOException {
-    return client.call(jedis -> state.executions.merge(jedis, actionKey.toString()));
+  public @Nullable Operation mergeExecution(String toolInvocationId, ActionKey actionKey)
+      throws IOException {
+    return client.call(
+        jedis -> {
+          Operation execution = state.executions.merge(jedis, actionKey.toString());
+          if (execution != null && !Strings.isNullOrEmpty(toolInvocationId)) {
+            state.toolInvocations.add(jedis, toolInvocationId, execution.getName());
+          }
+          return execution;
+        });
   }
 
   @SuppressWarnings("ConstantConditions")

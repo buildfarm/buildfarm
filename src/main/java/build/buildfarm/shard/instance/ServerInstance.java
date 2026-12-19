@@ -2486,7 +2486,10 @@ public class ServerInstance extends NodeInstance {
 
     while (execution == null && lookupAttempts-- != 0) {
       if (!ignoreMerge) {
-        execution = validateMergedExecution(backplane.mergeExecution(actionKey), actionKey);
+        execution =
+            validateMergedExecution(
+                backplane.mergeExecution(requestMetadata.getToolInvocationId(), actionKey),
+                actionKey);
         if (execution != null) {
           mergedExecutions.inc();
         }

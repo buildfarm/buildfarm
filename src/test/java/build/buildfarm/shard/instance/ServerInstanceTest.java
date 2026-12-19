@@ -823,7 +823,7 @@ public class ServerInstanceTest {
         build.buildfarm.v1test.Digest.newBuilder().setHash("merging-action").setSize(10).build();
     ActionKey actionKey = DigestUtil.asActionKey(actionDigest);
     Operation execution = Operation.newBuilder().setName("orphaned-execution").build();
-    when(mockBackplane.mergeExecution(actionKey)).thenReturn(execution);
+    when(mockBackplane.mergeExecution(any(String.class), eq(actionKey))).thenReturn(execution);
     SettableFuture<Void> future = SettableFuture.create();
     when(mockBackplane.watchExecution(eq(execution.getName()), any(Watcher.class)))
         .thenReturn(future);
@@ -854,7 +854,9 @@ public class ServerInstanceTest {
     // First mergeExecution returns null (no existing execution yet — both servers see empty state).
     // Second mergeExecution returns the winner's operation (the other server won the NX race).
     Operation winnerExecution = Operation.newBuilder().setName("winner-execution").build();
-    when(mockBackplane.mergeExecution(actionKey)).thenReturn(null).thenReturn(winnerExecution);
+    when(mockBackplane.mergeExecution(any(String.class), eq(actionKey)))
+        .thenReturn(null)
+        .thenReturn(winnerExecution);
 
     // prequeue returns false on the first attempt, simulating losing the SET NX race.
     when(mockBackplane.prequeue(any(ExecuteEntry.class), any(Operation.class), eq(false)))
@@ -880,7 +882,7 @@ public class ServerInstanceTest {
     verify(mockBackplane, never())
         .prequeue(any(ExecuteEntry.class), any(Operation.class), eq(true));
     // Verify the second iteration merged onto the winner's execution.
-    verify(mockBackplane, times(2)).mergeExecution(actionKey);
+    verify(mockBackplane, times(2)).mergeExecution(any(String.class), eq(actionKey));
     verify(mockBackplane, times(1))
         .watchExecution(eq(winnerExecution.getName()), any(Watcher.class));
   }
