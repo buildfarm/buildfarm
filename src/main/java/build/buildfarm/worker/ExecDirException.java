@@ -22,6 +22,8 @@ import static java.util.logging.Level.SEVERE;
 import build.buildfarm.cas.cfc.PutDirectoryException;
 import build.buildfarm.common.BlobNotFoundException;
 import build.buildfarm.common.DigestUtil;
+import build.buildfarm.common.resources.Resource;
+import build.buildfarm.common.resources.ResourceParser;
 import build.buildfarm.v1test.Digest;
 import com.google.protobuf.Any;
 import com.google.rpc.Code;
@@ -112,6 +114,20 @@ public class ExecDirException extends IOException {
     return exceptions;
   }
 
+  private static String missingBlobSubject(NoSuchFileException exception, Digest directoryDigest) {
+    try {
+      String resourceName = exception.getFile();
+      Digest missingDigest =
+          ResourceParser.getResourceType(resourceName) == Resource.TypeCase.DOWNLOAD_BLOB_REQUEST
+              ? ResourceParser.parseDownloadBlobRequest(resourceName).getBlob().getDigest()
+              : DigestUtil.parseDigest(resourceName);
+      return "blobs/" + DigestUtil.toString(missingDigest);
+    } catch (IllegalArgumentException | IndexOutOfBoundsException parseException) {
+      log.log(SEVERE, "unrecognized missing blob resource name", parseException);
+      return "blobs/" + DigestUtil.toString(directoryDigest);
+    }
+  }
+
   Status.Builder toStatus(Status.Builder status) {
     status.setCode(Code.FAILED_PRECONDITION.getNumber());
 
@@ -126,8 +142,9 @@ public class ExecDirException extends IOException {
             Violation.Builder violation = preconditionFailure.addViolationsBuilder();
             ViolationException.toViolation(
                 violation, putDirCause, /* path= */ null, /* isExecutable= */ false);
-            if (putDirCause instanceof NoSuchFileException) {
-              violation.setSubject("blobs/" + putDirCause.getMessage());
+            if (putDirCause instanceof NoSuchFileException noSuchFileException) {
+              violation.setSubject(
+                  missingBlobSubject(noSuchFileException, putDirException.getDigest()));
             } else {
               log.log(SEVERE, "unrecognized put dir cause exception", putDirCause);
               violation.setSubject("blobs/" + DigestUtil.toString(putDirException.getDigest()));
