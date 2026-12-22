@@ -53,6 +53,8 @@ import build.bazel.remote.execution.v2.SymlinkNode;
 import build.bazel.remote.execution.v2.Tree;
 import build.buildfarm.ac.ActionCache;
 import build.buildfarm.cas.ContentAddressableStorage;
+import build.buildfarm.cas.FastCDCChunker;
+import build.buildfarm.cas.RepMaxCDCChunker;
 import build.buildfarm.common.CasIndexResults;
 import build.buildfarm.common.DigestUtil;
 import build.buildfarm.common.DigestUtil.ActionKey;
@@ -98,6 +100,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.logging.Logger;
+import javax.net.ssl.SSLException;
 import lombok.extern.java.Log;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -1162,5 +1165,62 @@ public class NodeInstanceTest {
                 .get());
     verify(contentAddressableStorage, never())
         .getWrite(any(Compressor.Value.class), any(Digest.class), any(UUID.class), any());
+  }
+
+  @Test
+  public void fetchBlobSslFailureNamesSchemeHostAndPort() throws Exception {
+    NodeInstance instance = new DummyServerInstance(mock(ContentAddressableStorage.class), null);
+    HttpURLConnection connection = mock(HttpURLConnection.class);
+    when(connection.getResponseCode())
+        .thenThrow(new SSLException("Unsupported or unrecognized SSL message"));
+    URL url = mock(URL.class);
+    when(url.getProtocol()).thenReturn("https");
+    when(url.getHost()).thenReturn("mirror.example.com");
+    when(url.getPort()).thenReturn(8443);
+    when(url.openConnection()).thenReturn(connection);
+
+    Exception e =
+        assertThrows(
+            ExecutionException.class,
+            () ->
+                instance
+                    .fetchBlobUrls(
+                        ImmutableList.of(url),
+                        ImmutableMap.of(),
+                        Digest.getDefaultInstance(),
+                        Digest.newBuilder().setDigestFunction(DigestFunction.Value.SHA256).build(),
+                        RequestMetadata.getDefaultInstance())
+                    .get());
+    assertThat(e).hasCauseThat().isInstanceOf(SSLException.class);
+    assertThat(e)
+        .hasCauseThat()
+        .hasMessageThat()
+        .isEqualTo("Unsupported or unrecognized SSL message (https://mirror.example.com:8443)");
+  }
+
+  @Test
+  public void repMaxCdcUsesRepMaxCDCChunkerAndMinimumBlobSize() {
+    NodeInstance instance = new DummyServerInstance();
+
+    assertThat(
+            instance.createBlobChunker(
+                build.bazel.remote.execution.v2.ChunkingFunction.Value.REP_MAX_CDC,
+                DIGEST_UTIL,
+                ByteString.EMPTY.newInput()))
+        .isInstanceOf(RepMaxCDCChunker.class);
+    assertThat(
+            instance.createBlobChunker(
+                build.bazel.remote.execution.v2.ChunkingFunction.Value.FAST_CDC_2020,
+                DIGEST_UTIL,
+                ByteString.EMPTY.newInput()))
+        .isInstanceOf(FastCDCChunker.class);
+    assertThat(
+            instance.getMinimumBlobSize(
+                build.bazel.remote.execution.v2.ChunkingFunction.Value.REP_MAX_CDC))
+        .isEqualTo(512 * 1024L);
+    assertThat(
+            instance.getMinimumBlobSize(
+                build.bazel.remote.execution.v2.ChunkingFunction.Value.FAST_CDC_2020))
+        .isEqualTo(2 * 1024 * 1024L);
   }
 }

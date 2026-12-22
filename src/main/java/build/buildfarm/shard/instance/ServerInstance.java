@@ -71,6 +71,7 @@ import build.bazel.remote.execution.v2.ExecutionStage;
 import build.bazel.remote.execution.v2.FastCdc2020Params;
 import build.bazel.remote.execution.v2.Platform;
 import build.bazel.remote.execution.v2.Platform.Property;
+import build.bazel.remote.execution.v2.RepMaxCdcParams;
 import build.bazel.remote.execution.v2.RequestMetadata;
 import build.bazel.remote.execution.v2.ResultsCachePolicy;
 import build.bazel.remote.execution.v2.SymlinkAbsolutePathStrategy;
@@ -904,8 +905,17 @@ public class ServerInstance extends NodeInstance {
       throw new RuntimeException(e.getCause());
     }
     if (digest.getSize() == POPULATE_SIZE_FOR_HASH) {
-      Digest responseDigest = Iterables.getOnlyElement(missingOrPopulated);
-      if (responseDigest.getSizeBytes() == POPULATE_SIZE_FOR_HASH) {
+      Digest responseDigest = Iterables.getOnlyElement(missingOrPopulated, null);
+      if (responseDigest == null || responseDigest.getSizeBytes() == POPULATE_SIZE_FOR_HASH) {
+        return false;
+      }
+      result.mergeFrom(responseDigest);
+      return true;
+    }
+    if (digest.getSize() == -1) {
+      // A lookup that omits the digest has not resolved its size.
+      Digest responseDigest = Iterables.getOnlyElement(missingOrPopulated, null);
+      if (responseDigest == null || responseDigest.getSizeBytes() == -1) {
         return false;
       }
       result.mergeFrom(responseDigest);
@@ -1229,7 +1239,7 @@ public class ServerInstance extends NodeInstance {
 
             if (!missingDigestsFuture.isDone()) {
               if (workers.isEmpty()) {
-                missingDigestsFuture.set(blobDigests);
+                missingDigestsFuture.set(Iterables.concat(populatedDigests.build(), blobDigests));
               } else {
                 findMissingBlobsOnWorker(
                     requestId,
@@ -3449,6 +3459,7 @@ public class ServerInstance extends NodeInstance {
         configs.isAllowSymlinkTargetAbsolute()
             ? SymlinkAbsolutePathStrategy.Value.ALLOWED
             : SymlinkAbsolutePathStrategy.Value.DISALLOWED;
+    int repMaxCdcMinChunkSizeBytes = 256 * 1024;
     return super.getCacheCapabilities().toBuilder()
         .setActionCacheUpdateCapabilities(
             ActionCacheUpdateCapabilities.newBuilder()
@@ -3460,6 +3471,10 @@ public class ServerInstance extends NodeInstance {
             FastCdc2020Params.newBuilder()
                 .setAvgChunkSizeBytes(configs.getServer().getFastCdc2020AvgChunkSizeBytes())
                 .setSeed(configs.getServer().getFastCdc2020Seed()))
+        .setRepMaxCdcParams(
+            RepMaxCdcParams.newBuilder()
+                .setMinChunkSizeBytes(repMaxCdcMinChunkSizeBytes)
+                .setHorizonSizeBytes(8 * repMaxCdcMinChunkSizeBytes))
         .build();
   }
 

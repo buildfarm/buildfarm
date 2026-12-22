@@ -69,6 +69,7 @@ import build.buildfarm.cas.ContentAddressableStorage;
 import build.buildfarm.cas.ContentAddressableStorage.Blob;
 import build.buildfarm.cas.DigestMismatchException;
 import build.buildfarm.cas.FastCDCChunker;
+import build.buildfarm.cas.RepMaxCDCChunker;
 import build.buildfarm.common.CasIndexResults;
 import build.buildfarm.common.DigestUtil;
 import build.buildfarm.common.DigestUtil.ActionKey;
@@ -155,6 +156,7 @@ import java.util.logging.Logger;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import java.util.stream.StreamSupport;
+import javax.net.ssl.SSLException;
 import lombok.extern.java.Log;
 import org.apache.http.auth.Credentials;
 import org.jspecify.annotations.Nullable;
@@ -740,7 +742,17 @@ public abstract class NodeInstance extends InstanceBase {
     }
     connection.setInstanceFollowRedirects(true);
     // request timeout?
-    int status = connection.getResponseCode();
+    int status;
+    try {
+      status = connection.getResponseCode();
+    } catch (SSLException e) {
+      // the JDK message names no endpoint, so say which one we were talking to
+      String endpoint =
+          url.getPort() > 0
+              ? format("%s://%s:%d", url.getProtocol(), url.getHost(), url.getPort())
+              : format("%s://%s", url.getProtocol(), url.getHost());
+      throw new SSLException(format("%s (%s)", e.getMessage(), endpoint), e);
+    }
 
     if (status != HttpURLConnection.HTTP_OK) {
       String message = connection.getResponseMessage();
@@ -888,7 +900,7 @@ public abstract class NodeInstance extends InstanceBase {
                 getBlobWrite(
                     Compressor.Value.IDENTITY, actualDigest, UUID.randomUUID(), requestMetadata));
       } catch (Exception e) {
-        log.log(Level.WARNING, "download attempt failed", e);
+        log.log(Level.WARNING, format("download attempt failed: url[%d]=%s", urlIndex, url), e);
         lastException = e;
       }
       urlIndex++;
@@ -1941,7 +1953,8 @@ public abstract class NodeInstance extends InstanceBase {
         .build();
   }
 
-  private Iterator<Blob> createBlobChunker(
+  @VisibleForTesting
+  Iterator<Blob> createBlobChunker(
       ChunkingFunction.Value chunkingFunction, DigestUtil digestUtil, InputStream in) {
     if (chunkingFunction == ChunkingFunction.Value.FAST_CDC_2020) {
       return new FastCDCChunker(
@@ -1949,6 +1962,9 @@ public abstract class NodeInstance extends InstanceBase {
           in,
           configs.getServer().getFastCdc2020AvgChunkSizeBytes(),
           configs.getServer().getFastCdc2020Normalization());
+    }
+    if (chunkingFunction == ChunkingFunction.Value.REP_MAX_CDC) {
+      return new RepMaxCDCChunker(digestUtil, in);
     }
     throw new UnsupportedOperationException(
         format("chunking_function '%s' is not supported", chunkingFunction));
@@ -2010,12 +2026,18 @@ public abstract class NodeInstance extends InstanceBase {
     }
   }
 
-  // Blobs smaller than max_chunk_size (avg_chunk_size_bytes * 4) SHOULD be
-  // uploaded without chunking.
-  //
-  // We'll take SHOULD a bit more seriously here...
-  protected long getFastCDC2020MinBlobSize() {
-    return configs.getServer().getFastCdc2020AvgChunkSizeBytes() * 4;
+  @VisibleForTesting
+  long getMinimumBlobSize(ChunkingFunction.Value chunkingFunction) {
+    if (chunkingFunction == ChunkingFunction.Value.FAST_CDC_2020) {
+      // Blobs smaller than max_chunk_size (avg_chunk_size_bytes * 4) SHOULD be uploaded
+      // without chunking. We'll take SHOULD a bit more seriously here.
+      return configs.getServer().getFastCdc2020AvgChunkSizeBytes() * 4L;
+    }
+    if (chunkingFunction == ChunkingFunction.Value.REP_MAX_CDC) {
+      return 512 * 1024L;
+    }
+    throw new UnsupportedOperationException(
+        format("chunking_function '%s' is not supported", chunkingFunction));
   }
 
   @Override
@@ -2024,12 +2046,13 @@ public abstract class NodeInstance extends InstanceBase {
       Iterable<build.bazel.remote.execution.v2.Digest> chunkDigests,
       ChunkingFunction.Value chunkingFunction,
       RequestMetadata requestMetadata) {
-    if (expectedBlobDigest.getSize() < getFastCDC2020MinBlobSize()) {
+    long minimumBlobSize = getMinimumBlobSize(chunkingFunction);
+    if (expectedBlobDigest.getSize() < minimumBlobSize) {
       return immediateFailedFuture(
           new IllegalArgumentException(
               format(
                   "Blob size %d < minimum size %d.",
-                  expectedBlobDigest.getSize(), getFastCDC2020MinBlobSize())));
+                  expectedBlobDigest.getSize(), minimumBlobSize)));
     }
 
     long accumulatedSize = 0;

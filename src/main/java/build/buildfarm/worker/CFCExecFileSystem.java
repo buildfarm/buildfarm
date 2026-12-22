@@ -121,17 +121,12 @@ public class CFCExecFileSystem implements ExecFileSystem {
 
     ImmutableList.Builder<ListenableFuture<Void>> removeDirectoryFutures = ImmutableList.builder();
 
-    // only valid path under root is cache
+    // Keep the CAS root and explicitly permitted entries.
     for (Dirent dirent : dirents) {
       String name = dirent.getName();
-      if (!isValidRootEntry.test(name)) {
-        removeDirectoryFutures.add(
-            Directories.remove(root.resolve(name), fileStore, removeDirectoryService));
-      }
       Path child = root.resolve(name);
-      if (!child.equals(fileCache.getRoot())) {
-        removeDirectoryFutures.add(
-            Directories.remove(root.resolve(name), fileStore, removeDirectoryService));
+      if (!child.equals(fileCache.getRoot()) && !isValidRootEntry.test(name)) {
+        removeDirectoryFutures.add(Directories.remove(child, fileStore, removeDirectoryService));
       }
     }
 

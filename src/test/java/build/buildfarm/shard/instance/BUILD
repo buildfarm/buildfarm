@@ -16,6 +16,7 @@ java_test(
         "//src/main/java/build/buildfarm/instance",
         "//src/main/java/build/buildfarm/instance/server",
         "//src/main/java/build/buildfarm/instance/stub",
+        "//src/main/java/build/buildfarm/server/services",
         "//src/main/java/build/buildfarm/shard/ac",
         "//src/main/java/build/buildfarm/shard/instance",
         "//src/main/protobuf/build/buildfarm/v1test:buildfarm_java_proto",
@@ -33,6 +34,7 @@ java_test(
         "@buildfarm_maven//:redis_clients_jedis",
         "@googleapis//google/longrunning:longrunning_java_proto",
         "@googleapis//google/rpc:rpc_java_proto",
+        "@remoteapis//build/bazel/remote/asset/v1:remote_asset_java_proto",
         "@remoteapis//build/bazel/remote/execution/v2:remote_execution_java_proto",
     ],
 )
