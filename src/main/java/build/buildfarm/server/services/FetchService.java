@@ -28,12 +28,15 @@ import build.bazel.remote.execution.v2.DigestFunction;
 import build.bazel.remote.execution.v2.RequestMetadata;
 import build.buildfarm.common.DigestUtil;
 import build.buildfarm.common.grpc.TracingMetadataUtils;
+import build.buildfarm.common.net.URL;
 import build.buildfarm.instance.Instance;
 import build.buildfarm.v1test.Digest;
 import build.buildfarm.v1test.FetchQualifiers;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.io.BaseEncoding;
 import com.google.common.util.concurrent.FutureCallback;
 import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import io.grpc.stub.StreamObserver;
 import java.util.logging.Level;
 import lombok.extern.java.Log;
@@ -161,11 +164,34 @@ public class FetchService extends FetchImplBase {
           @Override
           public void onFailure(Throwable t) {
             // handle NoSuchFileException
-            log.log(Level.SEVERE, "fetch blob failed", t);
-            responseObserver.onError(t);
+            log.log(
+                Level.SEVERE,
+                format(
+                    "fetch blob failed: uris=%s, tool_invocation_id=%s",
+                    request.getUrisList().stream().map(URL::redact).toList(),
+                    requestMetadata.getToolInvocationId()),
+                t);
+            responseObserver.onError(toStatusException(t));
           }
         },
         directExecutor());
+  }
+
+  /**
+   * Preserves any gRPC status already carried by the throwable. Otherwise gRPC reports a bare
+   * UNKNOWN to the client, so attach the exception type and message as the description.
+   */
+  @VisibleForTesting
+  static StatusRuntimeException toStatusException(Throwable t) {
+    Status status = Status.fromThrowable(t);
+    if (status.getCode() == Status.Code.UNKNOWN && status.getDescription() == null) {
+      String detail = t.getClass().getSimpleName();
+      if (t.getMessage() != null) {
+        detail += ": " + t.getMessage();
+      }
+      status = status.withDescription("fetch blob failed: " + detail);
+    }
+    return status.asRuntimeException(Status.trailersFromThrowable(t));
   }
 
   private static build.buildfarm.v1test.Digest parseChecksumSRI(String checksum) {

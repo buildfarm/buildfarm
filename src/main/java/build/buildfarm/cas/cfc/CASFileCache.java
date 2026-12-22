@@ -14,6 +14,8 @@
 
 package build.buildfarm.cas.cfc;
 
+import static build.buildfarm.cas.ContentAddressableStorage.POPULATE_SIZE_FOR_HASH;
+import static build.buildfarm.cas.ContentAddressableStorage.filterMissingDigests;
 import static build.buildfarm.common.DigestUtil.OMITTED_DIGEST_FUNCTIONS;
 import static build.buildfarm.common.io.EvenMoreFiles.setReadOnlyPerms;
 import static build.buildfarm.common.io.Utils.getOrIOException;
@@ -534,14 +536,20 @@ public abstract class CASFileCache implements ContentAddressableStorage {
       Iterable<build.bazel.remote.execution.v2.Digest> digests, DigestFunction.Value digestFunction)
       throws InterruptedException {
     ImmutableList.Builder<build.bazel.remote.execution.v2.Digest> builder = ImmutableList.builder();
+    ImmutableList.Builder<build.bazel.remote.execution.v2.Digest> populatedDigests =
+        ImmutableList.builder();
     ImmutableList.Builder<String> found = ImmutableList.builder();
     build.bazel.remote.execution.v2.Digest.Builder result =
         build.bazel.remote.execution.v2.Digest.newBuilder();
+    Set<String> completeHashes = new HashSet<>();
     for (build.bazel.remote.execution.v2.Digest digest : digests) {
+      if (digest.getSizeBytes() == POPULATE_SIZE_FOR_HASH) {
+        completeHashes.add(digest.getHash());
+      }
       if (digest.getSizeBytes() != 0
           && !containsLocal(DigestUtil.fromDigest(digest, digestFunction), result, found::add)) {
         builder.add(digest);
-      } else if (digest.getSizeBytes() == -1) {
+      } else if (digest.getSizeBytes() == POPULATE_SIZE_FOR_HASH) {
         // may misbehave with delegate
         builder.add(result.build());
       }
@@ -552,8 +560,10 @@ public abstract class CASFileCache implements ContentAddressableStorage {
         accessed(foundDigests);
       }
     }
-    ImmutableList<build.bazel.remote.execution.v2.Digest> missingDigests = builder.build();
-    return CasFallbackDelegate.findMissingBlobs(delegate, missingDigests, digestFunction);
+    digests = filterMissingDigests(builder.build(), completeHashes, populatedDigests::add);
+    return Iterables.concat(
+        populatedDigests.build(),
+        CasFallbackDelegate.findMissingBlobs(delegate, digests, digestFunction));
   }
 
   @Override

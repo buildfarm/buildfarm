@@ -15,6 +15,8 @@
 package build.buildfarm.common.config;
 
 import com.google.common.collect.ImmutableSet;
+import java.util.Arrays;
+import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import lombok.Data;
@@ -71,6 +73,7 @@ public class Server {
   private int fastCdc2020AvgChunkSizeBytes = 512 * 1024;
   private int fastCdc2020Seed = 0;
   private int fastCdc2020Normalization = 2;
+  private List<AC> acs = Arrays.asList(new AC());
 
   public String getSession() {
     return String.format("buildfarm-server-%s-%s", getPublicName(), sessionGuid);
