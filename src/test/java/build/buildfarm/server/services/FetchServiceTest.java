@@ -14,6 +14,7 @@
 
 package build.buildfarm.server.services;
 
+import static com.google.common.truth.Truth.assertThat;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.eq;
@@ -37,7 +38,9 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.io.BaseEncoding;
 import com.google.common.util.concurrent.Futures;
 import com.google.protobuf.ByteString;
+import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
+import java.io.IOException;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -153,6 +156,30 @@ public class FetchServiceTest {
                 .setDigestFunction(DigestFunction.Value.BLAKE3)
                 .build());
     verify(response).onCompleted();
+  }
+
+  @Test
+  public void plainExceptionMessageIsReturnedToCaller() {
+    io.grpc.StatusRuntimeException e =
+        FetchService.toStatusException(new IOException("Download Failed: Unauthorized"));
+    assertThat(e.getStatus().getCode()).isEqualTo(Status.Code.UNKNOWN);
+    assertThat(e.getStatus().getDescription())
+        .isEqualTo("fetch blob failed: IOException: Download Failed: Unauthorized");
+  }
+
+  @Test
+  public void messagelessExceptionReportsTypeOnly() {
+    io.grpc.StatusRuntimeException e = FetchService.toStatusException(new IOException());
+    assertThat(e.getStatus().getDescription()).isEqualTo("fetch blob failed: IOException");
+  }
+
+  @Test
+  public void existingGrpcStatusIsPreserved() {
+    io.grpc.StatusRuntimeException e =
+        FetchService.toStatusException(
+            Status.NOT_FOUND.withDescription("gone").asRuntimeException());
+    assertThat(e.getStatus().getCode()).isEqualTo(Status.Code.NOT_FOUND);
+    assertThat(e.getStatus().getDescription()).isEqualTo("gone");
   }
 
   private String hashChecksumSRI(String hash) {

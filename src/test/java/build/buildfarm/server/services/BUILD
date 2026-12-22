@@ -16,6 +16,7 @@ java_test(
         "@buildfarm_maven//:com_google_guava_guava",
         "@buildfarm_maven//:com_google_protobuf_protobuf_java",
         "@buildfarm_maven//:com_google_truth_truth",
+        "@buildfarm_maven//:io_grpc_grpc_api",
         "@buildfarm_maven//:io_grpc_grpc_stub",
         "@buildfarm_maven//:org_mockito_mockito_core",
         "@remoteapis//build/bazel/remote/asset/v1:remote_asset_java_grpc",

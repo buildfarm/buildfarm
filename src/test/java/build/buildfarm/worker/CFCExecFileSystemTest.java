@@ -15,14 +15,52 @@
 package build.buildfarm.worker;
 
 import static com.google.common.truth.Truth.assertThat;
+import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
+import static com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import build.bazel.remote.execution.v2.Command;
+import build.buildfarm.cas.cfc.CASFileCache;
+import com.google.common.collect.ImmutableMap;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.TimeUnit;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
 
 @RunWith(JUnit4.class)
 public class CFCExecFileSystemTest {
+  @Rule public TemporaryFolder temp = new TemporaryFolder();
+
+  @Test
+  public void startupKeepsCasAndPermittedEntriesAndRemovesStaleExecutionDirectory()
+      throws Exception {
+    Path root = temp.getRoot().toPath();
+    Path cas = Files.createDirectory(root.resolve("cas"));
+    Path permitted = Files.createDirectory(root.resolve("action-cache"));
+    Path stale = Files.createDirectories(root.resolve("shard/executions"));
+    CASFileCache cache = mock(CASFileCache.class);
+    when(cache.getRoot()).thenReturn(cas);
+    try (ExecutorService service = newDirectExecutorService()) {
+      when(cache.start(any(), eq(service), eq(false), eq(true))).thenReturn(immediateVoidFuture());
+      ExecFileSystem fileSystem =
+          new CFCExecFileSystem(
+              root, cache, ImmutableMap.of(), false, service, service, service, null);
+      fileSystem.start(ignored -> {}, "action-cache"::equals, false, true).get(5, TimeUnit.SECONDS);
+
+      assertThat(Files.isDirectory(cas)).isTrue();
+      assertThat(Files.isDirectory(permitted)).isTrue();
+      assertThat(Files.exists(stale.getParent())).isFalse();
+    }
+  }
+
   @Test
   public void outputDirectoryWorkingDirectoryRelative() {
     Command command =
