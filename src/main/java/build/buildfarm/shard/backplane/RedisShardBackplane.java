@@ -33,6 +33,7 @@ import build.buildfarm.common.CasIndexResults;
 import build.buildfarm.common.CasIndexSettings;
 import build.buildfarm.common.DigestUtil;
 import build.buildfarm.common.DigestUtil.ActionKey;
+import build.buildfarm.common.SnapshotMap;
 import build.buildfarm.common.Time;
 import build.buildfarm.common.Visitor;
 import build.buildfarm.common.Watcher;
@@ -65,9 +66,7 @@ import build.buildfarm.worker.resources.LocalResourceSet;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Suppliers;
 import com.google.common.base.Throwables;
-import com.google.common.collect.ForwardingMap;
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ListMultimap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
@@ -130,58 +129,8 @@ public class RedisShardBackplane implements Backplane {
 
   private final Object storageWorkersRefreshLock = new Object();
   private volatile @Nullable Deadline storageWorkersDeadline = null;
-  private final SnapshotWorkerMap storageWorkers = new SnapshotWorkerMap();
+  private final SnapshotMap<String, ShardWorker> storageWorkers = new SnapshotMap<>();
   private final Supplier<Set<String>> recentExecuteWorkers;
-
-  private static final class SnapshotWorkerMap extends ForwardingMap<String, ShardWorker> {
-    private final Map<String, ShardWorker> mutable = new HashMap<>();
-    private volatile ImmutableMap<String, ShardWorker> snapshot = ImmutableMap.of();
-
-    @Override
-    protected Map<String, ShardWorker> delegate() {
-      return snapshot;
-    }
-
-    ImmutableMap<String, ShardWorker> snapshot() {
-      return snapshot;
-    }
-
-    synchronized void replaceAll(Map<String, ShardWorker> newWorkers) {
-      mutable.clear();
-      mutable.putAll(newWorkers);
-      snapshot = ImmutableMap.copyOf(mutable);
-    }
-
-    @Override
-    public synchronized @Nullable ShardWorker put(String key, ShardWorker value) {
-      ShardWorker previous = mutable.put(key, value);
-      snapshot = ImmutableMap.copyOf(mutable);
-      return previous;
-    }
-
-    @Override
-    public synchronized @Nullable ShardWorker remove(Object key) {
-      ShardWorker previous = mutable.remove(key);
-      if (previous != null) {
-        snapshot = ImmutableMap.copyOf(mutable);
-      }
-      return previous;
-    }
-
-    @Override
-    public synchronized void putAll(Map<? extends String, ? extends ShardWorker> map) {
-      mutable.putAll(map);
-      snapshot = ImmutableMap.copyOf(mutable);
-    }
-
-    @Override
-    public synchronized void clear() {
-      if (!mutable.isEmpty()) {
-        mutable.clear();
-        snapshot = ImmutableMap.of();
-      }
-    }
-  }
 
   private DistributedState state = new DistributedState();
 
@@ -784,16 +733,11 @@ public class RedisShardBackplane implements Backplane {
     if (deadline == null || deadline.isExpired()) {
       synchronized (storageWorkersRefreshLock) {
         if (storageWorkersDeadline == null || storageWorkersDeadline.isExpired()) {
-          fetchAndUpdateStorageWorkers();
+          storageWorkers.replaceAll(client.call(this::fetchAndExpireStorageWorkers));
+          storageWorkersDeadline = Deadline.after(workerSetMaxAge, SECONDS);
         }
       }
     }
-  }
-
-  private void fetchAndUpdateStorageWorkers() throws IOException {
-    Map<String, ShardWorker> newWorkers = client.call(this::fetchAndExpireStorageWorkers);
-    storageWorkers.replaceAll(newWorkers);
-    storageWorkersDeadline = Deadline.after(workerSetMaxAge, SECONDS);
   }
 
   private CasWorkerMap createCasWorkerMap(UnifiedJedis jedis) {
