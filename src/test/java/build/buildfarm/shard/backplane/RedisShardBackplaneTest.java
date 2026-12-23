@@ -19,7 +19,9 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.eq;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -29,6 +31,7 @@ import static org.mockito.Mockito.withSettings;
 
 import build.bazel.remote.execution.v2.ExecutionStage;
 import build.bazel.remote.execution.v2.RequestMetadata;
+import build.buildfarm.common.CasIndexResults;
 import build.buildfarm.common.DigestUtil;
 import build.buildfarm.common.DigestUtil.HashFunction;
 import build.buildfarm.common.config.BuildfarmConfigs;
@@ -62,6 +65,7 @@ import com.google.longrunning.Operation;
 import com.google.protobuf.ByteString;
 import java.io.IOException;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -76,10 +80,13 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 import redis.clients.jedis.AbstractPipeline;
 import redis.clients.jedis.UnifiedJedis;
+import redis.clients.jedis.params.ScanParams;
+import redis.clients.jedis.resps.ScanResult;
 
 @RunWith(JUnit4.class)
 public class RedisShardBackplaneTest {
@@ -709,5 +716,244 @@ public class RedisShardBackplaneTest {
             "",
             ShardCodec.DEFAULT_CODEC.worker().print(shardWorker));
     verify(jedis, times(1)).publish(anyString(), anyString());
+  }
+
+  private UnifiedJedis jedisWithCasKeys(
+      Set<String> storageWorkers, Map<String, Set<String>> casKeys) {
+    UnifiedJedis jedis = mock(UnifiedJedis.class);
+    when(mockJedisClusterFactory.get()).thenReturn(jedis);
+    when(jedis.hkeys(configs.getBackplane().getWorkersHashName() + "_storage"))
+        .thenReturn(storageWorkers);
+    when(jedis.scan(eq("0"), any(ScanParams.class)))
+        .thenReturn(new ScanResult<>("0", ImmutableList.copyOf(casKeys.keySet())));
+    casKeys.forEach((key, hosts) -> when(jedis.smembers(key)).thenReturn(hosts));
+    return jedis;
+  }
+
+  @Test
+  public void reindexCasRemovesOnlyWorkersMissingFromStorageWorkers() throws IOException {
+    String keptKey = configs.getBackplane().getCasPrefix() + ":kept/1";
+    String deletedKey = configs.getBackplane().getCasPrefix() + ":deleted/1";
+    UnifiedJedis jedis =
+        jedisWithCasKeys(
+            ImmutableSet.of("active"),
+            ImmutableMap.of(
+                keptKey, ImmutableSet.of("active", "departed"),
+                deletedKey, ImmutableSet.of("departed")));
+    RedisShardBackplane backplane = createBackplane("reindex-cas-test");
+    backplane.start("startTime/test:0000", name -> {});
+
+    CasIndexResults results = backplane.reindexCas();
+
+    verify(jedis, times(1)).srem(keptKey, "departed");
+    verify(jedis, times(1)).srem(deletedKey, "departed");
+    verify(jedis, never()).del(anyString());
+    assertThat(results.totalKeys).isEqualTo(2);
+    assertThat(results.removedKeys).isEqualTo(1);
+    assertThat(results.removedHosts).isEqualTo(2);
+  }
+
+  @Test
+  public void reindexCasLeavesTheCasAloneWithoutStorageWorkers() throws IOException {
+    String key = configs.getBackplane().getCasPrefix() + ":hash/1";
+    UnifiedJedis jedis =
+        jedisWithCasKeys(ImmutableSet.of(), ImmutableMap.of(key, ImmutableSet.of("active")));
+    RedisShardBackplane backplane = createBackplane("reindex-cas-no-workers-test");
+    backplane.start("startTime/test:0000", name -> {});
+
+    CasIndexResults results = backplane.reindexCas();
+
+    verify(jedis, never()).del(anyString());
+    verify(jedis, never()).srem(anyString(), any(String[].class));
+    assertThat(results.removedKeys).isEqualTo(0);
+  }
+
+  @Test
+  public void reindexCasKeepsWorkerRegisteredDuringScanAndCachesIt() throws IOException {
+    String workersHash = configs.getBackplane().getWorkersHashName() + "_storage";
+    String firstKey = configs.getBackplane().getCasPrefix() + ":joined-first/1";
+    String mixedKey = configs.getBackplane().getCasPrefix() + ":mixed/1";
+    String nextPageKey = configs.getBackplane().getCasPrefix() + ":joined-next-page/1";
+    UnifiedJedis jedis = mock(UnifiedJedis.class);
+    when(mockJedisClusterFactory.get()).thenReturn(jedis);
+    when(jedis.hkeys(workersHash))
+        .thenReturn(ImmutableSet.of("active"), ImmutableSet.of("active", "joined"));
+    when(jedis.scan(eq("0"), any(ScanParams.class)))
+        .thenReturn(new ScanResult<>("1", ImmutableList.of(firstKey, mixedKey)));
+    when(jedis.scan(eq("1"), any(ScanParams.class)))
+        .thenReturn(new ScanResult<>("0", ImmutableList.of(nextPageKey)));
+    when(jedis.smembers(firstKey)).thenReturn(ImmutableSet.of("joined"));
+    when(jedis.smembers(mixedKey)).thenReturn(ImmutableSet.of("joined", "departed"));
+    when(jedis.smembers(nextPageKey)).thenReturn(ImmutableSet.of("active", "joined"));
+    RedisShardBackplane backplane = createBackplane("reindex-cas-mid-scan-register-test");
+    backplane.start("startTime/test:0000", name -> {});
+
+    CasIndexResults results = backplane.reindexCas();
+
+    InOrder order = inOrder(jedis);
+    order.verify(jedis).hkeys(workersHash);
+    order.verify(jedis).smembers(firstKey);
+    order.verify(jedis).smembers(mixedKey);
+    order.verify(jedis).hkeys(workersHash);
+    order.verify(jedis).srem(mixedKey, "departed");
+    order.verify(jedis).smembers(nextPageKey);
+    verify(jedis, times(2)).hkeys(workersHash);
+    verify(jedis, never()).srem(eq(firstKey), any(String[].class));
+    verify(jedis, never()).srem(eq(nextPageKey), any(String[].class));
+    verify(jedis, never()).del(anyString());
+    assertThat(results.totalKeys).isEqualTo(3);
+    assertThat(results.removedKeys).isEqualTo(0);
+    assertThat(results.removedHosts).isEqualTo(1);
+  }
+
+  @Test
+  public void reindexCasUsesSingleRecheckForDirtyBatchInOneScanPage() throws IOException {
+    String workersHash = configs.getBackplane().getWorkersHashName() + "_storage";
+    String key1 = configs.getBackplane().getCasPrefix() + ":dirty-1/1";
+    String key2 = configs.getBackplane().getCasPrefix() + ":dirty-2/1";
+    String key3 = configs.getBackplane().getCasPrefix() + ":dirty-3/1";
+    UnifiedJedis jedis = mock(UnifiedJedis.class);
+    when(mockJedisClusterFactory.get()).thenReturn(jedis);
+    when(jedis.hkeys(workersHash)).thenReturn(ImmutableSet.of("active"));
+    when(jedis.scan(eq("0"), any(ScanParams.class)))
+        .thenReturn(new ScanResult<>("0", ImmutableList.of(key1, key2, key3)));
+    when(jedis.smembers(key1)).thenReturn(ImmutableSet.of("active", "departed"));
+    when(jedis.smembers(key2)).thenReturn(ImmutableSet.of("departed"));
+    when(jedis.smembers(key3)).thenReturn(ImmutableSet.of("active", "departed"));
+    RedisShardBackplane backplane = createBackplane("reindex-cas-batch-single-recheck-test");
+    backplane.start("startTime/test:0000", name -> {});
+
+    CasIndexResults results = backplane.reindexCas();
+
+    InOrder order = inOrder(jedis);
+    order.verify(jedis).hkeys(workersHash);
+    order.verify(jedis).smembers(key1);
+    order.verify(jedis).smembers(key2);
+    order.verify(jedis).smembers(key3);
+    order.verify(jedis).hkeys(workersHash);
+    order.verify(jedis).srem(key1, "departed");
+    order.verify(jedis).srem(key2, "departed");
+    order.verify(jedis).srem(key3, "departed");
+    verify(jedis, times(2)).hkeys(workersHash);
+    verify(jedis, never()).del(anyString());
+    assertThat(results.totalKeys).isEqualTo(3);
+    assertThat(results.removedKeys).isEqualTo(1);
+    assertThat(results.removedHosts).isEqualTo(3);
+  }
+
+  @Test
+  public void reindexCasFlushesDirtyBatchAtBoundInsideLargeScanPage() throws IOException {
+    String workersHash = configs.getBackplane().getWorkersHashName() + "_storage";
+    int dirtyCount = 257;
+    List<String> scanKeys = new ArrayList<>();
+    UnifiedJedis jedis = mock(UnifiedJedis.class);
+    when(mockJedisClusterFactory.get()).thenReturn(jedis);
+    when(jedis.hkeys(workersHash)).thenReturn(ImmutableSet.of("active"));
+    String cleanKey = configs.getBackplane().getCasPrefix() + ":clean/1";
+    scanKeys.add(cleanKey);
+    when(jedis.smembers(cleanKey)).thenReturn(ImmutableSet.of("active"));
+    for (int i = 0; i < dirtyCount; i++) {
+      String dirtyKey = configs.getBackplane().getCasPrefix() + ":dirty-" + i + "/1";
+      scanKeys.add(dirtyKey);
+      when(jedis.smembers(dirtyKey)).thenReturn(ImmutableSet.of("active", "departed"));
+    }
+    when(jedis.scan(eq("0"), any(ScanParams.class))).thenReturn(new ScanResult<>("0", scanKeys));
+    RedisShardBackplane backplane = createBackplane("reindex-cas-bounded-batch-test");
+    backplane.start("startTime/test:0000", name -> {});
+
+    CasIndexResults results = backplane.reindexCas();
+
+    verify(jedis, times(3)).hkeys(workersHash);
+    verify(jedis, never()).srem(eq(cleanKey), any(String[].class));
+    verify(jedis, times(1)).srem(configs.getBackplane().getCasPrefix() + ":dirty-0/1", "departed");
+    verify(jedis, times(1))
+        .srem(configs.getBackplane().getCasPrefix() + ":dirty-255/1", "departed");
+    verify(jedis, times(1))
+        .srem(configs.getBackplane().getCasPrefix() + ":dirty-256/1", "departed");
+    assertThat(results.totalKeys).isEqualTo(dirtyCount + 1);
+    assertThat(results.removedKeys).isEqualTo(0);
+    assertThat(results.removedHosts).isEqualTo(dirtyCount);
+  }
+
+  @Test
+  public void reindexCasAbortsWithoutPruningWhenStorageWorkersBecomesEmptyOnRecheck()
+      throws IOException {
+    String workersHash = configs.getBackplane().getWorkersHashName() + "_storage";
+    String cleanKey = configs.getBackplane().getCasPrefix() + ":clean/1";
+    String firstKey = configs.getBackplane().getCasPrefix() + ":first/1";
+    String secondKey = configs.getBackplane().getCasPrefix() + ":second/1";
+    String nextPageKey = configs.getBackplane().getCasPrefix() + ":next/1";
+    UnifiedJedis jedis = mock(UnifiedJedis.class);
+    when(mockJedisClusterFactory.get()).thenReturn(jedis);
+    when(jedis.hkeys(workersHash)).thenReturn(ImmutableSet.of("active"), ImmutableSet.of());
+    when(jedis.scan(eq("0"), any(ScanParams.class)))
+        .thenReturn(new ScanResult<>("42", ImmutableList.of(cleanKey, firstKey, secondKey)));
+    when(jedis.scan(eq("42"), any(ScanParams.class)))
+        .thenReturn(new ScanResult<>("0", ImmutableList.of(nextPageKey)));
+    when(jedis.smembers(cleanKey)).thenReturn(ImmutableSet.of("active"));
+    when(jedis.smembers(firstKey)).thenReturn(ImmutableSet.of("departed"));
+    when(jedis.smembers(secondKey)).thenReturn(ImmutableSet.of("departed"));
+    RedisShardBackplane backplane = createBackplane("reindex-cas-empty-recheck-test");
+    backplane.start("startTime/test:0000", name -> {});
+
+    CasIndexResults results = backplane.reindexCas();
+
+    verify(jedis, times(2)).hkeys(workersHash);
+    verify(jedis, never()).srem(anyString(), any(String[].class));
+    verify(jedis, never()).del(anyString());
+    verify(jedis, never()).scan(eq("42"), any(ScanParams.class));
+    assertThat(results.totalKeys).isEqualTo(1);
+    assertThat(results.removedKeys).isEqualTo(0);
+    assertThat(results.removedHosts).isEqualTo(0);
+  }
+
+  @Test
+  public void reindexCasSkipsExtraHkeysWhenAllHostsAreAlreadyActive() throws IOException {
+    String workersHash = configs.getBackplane().getWorkersHashName() + "_storage";
+    String key1 = configs.getBackplane().getCasPrefix() + ":active-1/1";
+    String key2 = configs.getBackplane().getCasPrefix() + ":active-both/1";
+    String key3 = configs.getBackplane().getCasPrefix() + ":active-2/1";
+    UnifiedJedis jedis =
+        jedisWithCasKeys(
+            ImmutableSet.of("active-1", "active-2"),
+            ImmutableMap.of(
+                key1, ImmutableSet.of("active-1"),
+                key2, ImmutableSet.of("active-1", "active-2"),
+                key3, ImmutableSet.of("active-2")));
+    RedisShardBackplane backplane = createBackplane("reindex-cas-fast-path-test");
+    backplane.start("startTime/test:0000", name -> {});
+
+    CasIndexResults results = backplane.reindexCas();
+
+    verify(jedis, times(1)).hkeys(workersHash);
+    verify(jedis, never()).srem(anyString(), any(String[].class));
+    verify(jedis, never()).del(anyString());
+    assertThat(results.totalKeys).isEqualTo(3);
+    assertThat(results.removedKeys).isEqualTo(0);
+    assertThat(results.removedHosts).isEqualTo(0);
+  }
+
+  @Test
+  public void reindexCasPrunesWorkerThatDepartedDuringScanOnRecheck() throws IOException {
+    String workersHash = configs.getBackplane().getWorkersHashName() + "_storage";
+    String key = configs.getBackplane().getCasPrefix() + ":churn/1";
+    UnifiedJedis jedis = mock(UnifiedJedis.class);
+    when(mockJedisClusterFactory.get()).thenReturn(jedis);
+    when(jedis.hkeys(workersHash))
+        .thenReturn(ImmutableSet.of("active", "departing"), ImmutableSet.of("active", "joined"));
+    when(jedis.scan(eq("0"), any(ScanParams.class)))
+        .thenReturn(new ScanResult<>("0", ImmutableList.of(key)));
+    when(jedis.smembers(key)).thenReturn(ImmutableSet.of("departing", "joined"));
+    RedisShardBackplane backplane = createBackplane("reindex-cas-churn-test");
+    backplane.start("startTime/test:0000", name -> {});
+
+    CasIndexResults results = backplane.reindexCas();
+
+    verify(jedis, times(2)).hkeys(workersHash);
+    verify(jedis, times(1)).srem(key, "departing");
+    verify(jedis, never()).del(anyString());
+    assertThat(results.totalKeys).isEqualTo(1);
+    assertThat(results.removedKeys).isEqualTo(0);
+    assertThat(results.removedHosts).isEqualTo(1);
   }
 }
