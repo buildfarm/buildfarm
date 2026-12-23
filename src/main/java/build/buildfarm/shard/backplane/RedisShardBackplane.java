@@ -33,6 +33,7 @@ import build.buildfarm.common.CasIndexResults;
 import build.buildfarm.common.CasIndexSettings;
 import build.buildfarm.common.DigestUtil;
 import build.buildfarm.common.DigestUtil.ActionKey;
+import build.buildfarm.common.SnapshotMap;
 import build.buildfarm.common.Time;
 import build.buildfarm.common.Visitor;
 import build.buildfarm.common.Watcher;
@@ -90,7 +91,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -127,8 +127,9 @@ public class RedisShardBackplane implements Backplane {
   private ExecutorService pipelineExecutor = null;
   private @Nullable RedisClient client = null;
 
-  private Deadline storageWorkersDeadline = null;
-  private final Map<String, ShardWorker> storageWorkers = new ConcurrentHashMap<>();
+  private final Object storageWorkersRefreshLock = new Object();
+  private volatile @Nullable Deadline storageWorkersDeadline = null;
+  private final SnapshotMap<String, ShardWorker> storageWorkers = new SnapshotMap<>();
   private final Supplier<Set<String>> recentExecuteWorkers;
 
   private DistributedState state = new DistributedState();
@@ -701,23 +702,24 @@ public class RedisShardBackplane implements Backplane {
   }
 
   /**
-   * Returns a new set containing copies of the storage workers. Note: This method does not grant
-   * access to the shared storage set.
+   * Returns an unmodifiable snapshot of the storage workers. Note: This method does not grant
+   * access to the mutable storage set.
    */
   @Override
   public Collection<ShardWorker> getStorageWorkers() throws IOException {
     refreshStorageWorkersIfExpired();
-    return new ArrayList<>(storageWorkers.values());
+    return storageWorkers.snapshot().values();
   }
 
   @Override
   public Map<String, Long> getWorkersStartTimeInEpochSecs(Set<String> workerNames)
       throws IOException {
     refreshStorageWorkersIfExpired();
+    Map<String, ShardWorker> workers = storageWorkers.snapshot();
     Map<String, Long> workerAndStartTime = new HashMap<>();
     workerNames.forEach(
         worker -> {
-          ShardWorker workerInfo = storageWorkers.get(worker);
+          ShardWorker workerInfo = workers.get(worker);
           if (workerInfo != null) {
             workerAndStartTime.put(
                 worker, MILLISECONDS.toSeconds(workerInfo.getFirstRegisteredAt()));
@@ -726,14 +728,15 @@ public class RedisShardBackplane implements Backplane {
     return workerAndStartTime;
   }
 
-  private synchronized void refreshStorageWorkersIfExpired() throws IOException {
-    if (storageWorkersDeadline == null || storageWorkersDeadline.isExpired()) {
-      synchronized (storageWorkers) {
-        Map<String, ShardWorker> newWorkers = client.call(this::fetchAndExpireStorageWorkers);
-        storageWorkers.clear();
-        storageWorkers.putAll(newWorkers);
+  private void refreshStorageWorkersIfExpired() throws IOException {
+    Deadline deadline = storageWorkersDeadline;
+    if (deadline == null || deadline.isExpired()) {
+      synchronized (storageWorkersRefreshLock) {
+        if (storageWorkersDeadline == null || storageWorkersDeadline.isExpired()) {
+          storageWorkers.replaceAll(client.call(this::fetchAndExpireStorageWorkers));
+          storageWorkersDeadline = Deadline.after(workerSetMaxAge, SECONDS);
+        }
       }
-      storageWorkersDeadline = Deadline.after(workerSetMaxAge, SECONDS);
     }
   }
 
