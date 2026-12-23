@@ -31,6 +31,7 @@ import redis.clients.jedis.exceptions.JedisException;
 
 public class RedisClient implements Closeable {
   private static final String MISCONF_RESPONSE = "MISCONF";
+  private static final String CLUSTERDOWN_RESPONSE = "CLUSTERDOWN";
 
   @FunctionalInterface
   public interface JedisContext<T> {
@@ -118,11 +119,14 @@ public class RedisClient implements Closeable {
         if (e.getMessage() != null && e.getMessage().startsWith(MISCONF_RESPONSE)) {
           throw new JedisMisconfigurationException(e.getMessage());
         }
+        if (e instanceof JedisClusterException
+            && e.getMessage() != null
+            && e.getMessage().startsWith(CLUSTERDOWN_RESPONSE)) {
+          throw new IOException(Status.UNAVAILABLE.withCause(e).asException());
+        }
         throw e;
       }
-    } catch (JedisMisconfigurationException
-        | JedisClusterOperationException
-        | JedisClusterException e) {
+    } catch (JedisMisconfigurationException | JedisClusterOperationException e) {
       // In regards to a Jedis misconfiguration,
       // the backplane is configured not to accept writes currently
       // as a result of an error. The error is meant to indicate

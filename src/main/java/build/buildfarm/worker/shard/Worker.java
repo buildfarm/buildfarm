@@ -750,6 +750,9 @@ public final class Worker extends LoggingMain {
 
   @VisibleForTesting
   void recordFatalRegistrationFailure(Throwable failure) {
+    if (shutdownInitiated.get()) {
+      return;
+    }
     if (fatalRegistrationFailure.compareAndSet(null, failure)) {
       log.log(SEVERE, "Worker registration failed; initiating shutdown", failure);
       initiateShutdown();

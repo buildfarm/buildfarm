@@ -263,4 +263,23 @@ public class WorkerTest {
     assertThat(worker.exitStatus()).isEqualTo(0);
     assertThat(exitCodes).isEmpty();
   }
+
+  @Test
+  public void registrationFailureAfterShutdownInitiatedIsIgnored() throws Exception {
+    Backplane backplane = mock(Backplane.class);
+    ShardWorkerContext context = mock(ShardWorkerContext.class);
+    Server server = mock(Server.class);
+    Pipeline pipeline = mock(Pipeline.class);
+    PipelineStage matchStage = mock(PipelineStage.class);
+    when(backplane.isStopped()).thenReturn(true);
+    when(context.inGracefulShutdown()).thenReturn(false);
+    when(server.isShutdown()).thenReturn(false);
+
+    Worker worker = new Worker(backplane, context, server, pipeline, matchStage);
+    worker.initiateShutdown();
+    worker.createFailsafeRegistrationRunnable(() -> false).run();
+
+    assertThat(worker.getFatalRegistrationFailure()).isNull();
+    assertThat(worker.exitStatus()).isEqualTo(0);
+  }
 }

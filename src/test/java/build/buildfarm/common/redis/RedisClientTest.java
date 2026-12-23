@@ -15,6 +15,7 @@
 package build.buildfarm.common.redis;
 
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assert.assertThrows;
 import static org.mockito.Mockito.mock;
 
 import io.grpc.Status;
@@ -114,5 +115,21 @@ public class RedisClientTest {
     }
     assertThat(status.getCode()).isEqualTo(Code.UNAVAILABLE);
     assertThat(cause).isSameInstanceAs(clusterDown);
+  }
+
+  @Test
+  public void callNonClusterDownJedisClusterExceptionIsRethrown() {
+    RedisClient client = new RedisClient(mock(JedisCluster.class));
+    JedisClusterException crossSlot =
+        new JedisClusterException("CROSSSLOT Keys in request don't hash to the same slot");
+    JedisClusterException thrown =
+        assertThrows(
+            JedisClusterException.class,
+            () ->
+                client.call(
+                    jedis -> {
+                      throw crossSlot;
+                    }));
+    assertThat(thrown).isSameInstanceAs(crossSlot);
   }
 }
