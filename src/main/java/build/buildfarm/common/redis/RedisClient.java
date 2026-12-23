@@ -23,6 +23,7 @@ import java.net.SocketTimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import redis.clients.jedis.UnifiedJedis;
+import redis.clients.jedis.exceptions.JedisClusterException;
 import redis.clients.jedis.exceptions.JedisClusterOperationException;
 import redis.clients.jedis.exceptions.JedisConnectionException;
 import redis.clients.jedis.exceptions.JedisDataException;
@@ -114,12 +115,14 @@ public class RedisClient implements Closeable {
       try {
         return withJedis.run(jedis);
       } catch (JedisDataException e) {
-        if (e.getMessage().startsWith(MISCONF_RESPONSE)) {
+        if (e.getMessage() != null && e.getMessage().startsWith(MISCONF_RESPONSE)) {
           throw new JedisMisconfigurationException(e.getMessage());
         }
         throw e;
       }
-    } catch (JedisMisconfigurationException | JedisClusterOperationException e) {
+    } catch (JedisMisconfigurationException
+        | JedisClusterOperationException
+        | JedisClusterException e) {
       // In regards to a Jedis misconfiguration,
       // the backplane is configured not to accept writes currently
       // as a result of an error. The error is meant to indicate

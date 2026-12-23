@@ -26,6 +26,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
 import redis.clients.jedis.JedisCluster;
+import redis.clients.jedis.exceptions.JedisClusterException;
 import redis.clients.jedis.exceptions.JedisClusterOperationException;
 import redis.clients.jedis.exceptions.JedisConnectionException;
 
@@ -93,5 +94,25 @@ public class RedisClientTest {
       status = Status.fromThrowable(e);
     }
     assertThat(status.getCode()).isEqualTo(Code.UNAVAILABLE);
+  }
+
+  @Test
+  public void callJedisClusterDownExceptionIsUnavailable() {
+    RedisClient client = new RedisClient(mock(JedisCluster.class));
+    JedisClusterException clusterDown =
+        new JedisClusterException("CLUSTERDOWN The cluster is down");
+    Status status = Status.UNKNOWN;
+    Throwable cause = null;
+    try {
+      client.call(
+          jedis -> {
+            throw clusterDown;
+          });
+    } catch (IOException e) {
+      status = Status.fromThrowable(e);
+      cause = status.getCause();
+    }
+    assertThat(status.getCode()).isEqualTo(Code.UNAVAILABLE);
+    assertThat(cause).isSameInstanceAs(clusterDown);
   }
 }

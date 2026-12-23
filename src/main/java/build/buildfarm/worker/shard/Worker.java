@@ -104,6 +104,7 @@ import build.buildfarm.worker.resources.LocalResourceSet;
 import build.buildfarm.worker.resources.LocalResourceSet.PoolResource;
 import build.buildfarm.worker.resources.LocalResourceSetUtils;
 import com.github.luben.zstd.ZstdInputStreamNoFinalizer;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
 import com.google.common.cache.LoadingCache;
 import com.google.common.collect.ImmutableList;
@@ -162,7 +163,9 @@ import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.IntConsumer;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.stream.Collectors;
@@ -177,42 +180,42 @@ public final class Worker extends LoggingMain {
 
   private static final java.util.logging.Logger nettyLogger =
       java.util.logging.Logger.getLogger("io.grpc.netty");
-  private final Counter healthCheckMetric =
+  private static final Counter healthCheckMetric =
       Counter.build()
           .name("health_check")
           .labelNames("lifecycle")
           .help("Service health check.")
           .register();
-  private final Counter workerPausedMetric =
+  private static final Counter workerPausedMetric =
       Counter.build().name("worker_paused").help("Worker paused.").register();
-  private final Gauge executionSlotUsage = // now Market stock - balance
+  private static final Gauge executionSlotUsage = // now Market stock - balance
       Gauge.build().name("execution_slot_usage").help("Execution slot Usage.").register();
-  private final Gauge executionSlotsTotal =
+  private static final Gauge executionSlotsTotal =
       Gauge.build()
           .name("execution_slots_total")
           .help("Total execution slots configured on worker.")
           .register();
-  private final Gauge inputFetchSlotsTotal =
+  private static final Gauge inputFetchSlotsTotal =
       Gauge.build()
           .name("input_fetch_slots_total")
           .help("Total input fetch slots configured on worker.")
           .register();
-  private final Gauge reportResultSlotsTotal =
+  private static final Gauge reportResultSlotsTotal =
       Gauge.build()
           .name("report_result_slots_total")
           .help("Total report result slots configured on worker.")
           .register();
-  private final Counter fetchedBytesTotal =
+  private static final Counter fetchedBytesTotal =
       Counter.build()
           .name("fetched_bytes_total")
           .help("Total number of bytes fetched for executions.")
           .register();
-  private final Counter createdLinkedDirectoriesTotal =
+  private static final Counter createdLinkedDirectoriesTotal =
       Counter.build()
           .name("created_linked_directories_total")
           .help("Total number of novel linked input directories created.")
           .register();
-  private final Counter completedExecutions =
+  private static final Counter completedExecutions =
       Counter.build().name("completed_operations").help("Completed operations.").register();
 
   private static final int shutdownWaitTimeInSeconds = 10;
@@ -236,6 +239,7 @@ public final class Worker extends LoggingMain {
   private LoadingCache<String, StubInstance> workerStubs;
   private AtomicBoolean released = new AtomicBoolean(true);
   private AtomicBoolean shutdownInitiated = new AtomicBoolean(false);
+  private final AtomicReference<Throwable> fatalRegistrationFailure = new AtomicReference<>();
   private boolean startWritable = true;
   private SdkTracerProvider oTelSdkTracerProvider;
   private final PrometheusPublisher prometheusPublisher = new PrometheusPublisher();
@@ -288,6 +292,21 @@ public final class Worker extends LoggingMain {
 
   private Worker() {
     super("BuildFarmShardWorker");
+  }
+
+  @VisibleForTesting
+  Worker(
+      Backplane backplane,
+      ShardWorkerContext context,
+      Server server,
+      @Nullable Pipeline pipeline,
+      @Nullable PipelineStage matchStage) {
+    super("BuildFarmShardWorker");
+    this.backplane = backplane;
+    this.context = context;
+    this.server = server;
+    this.pipeline = pipeline;
+    this.matchStage = matchStage;
   }
 
   private Operation stripOperation(Operation operation) {
@@ -722,83 +741,98 @@ public final class Worker extends LoggingMain {
     throw Status.UNAVAILABLE.withDescription("backplane was stopped").asRuntimeException();
   }
 
-  private void addWorker(ShardWorker worker) {
-    while (!backplane.isStopped()) {
-      try {
-        backplane.addWorker(worker);
-        return;
-      } catch (IOException e) {
-        Status status = Status.fromThrowable(e);
-        if (status.getCode() != Code.UNAVAILABLE && status.getCode() != Code.DEADLINE_EXCEEDED) {
-          throw status.asRuntimeException();
-        }
-      }
+  private void addWorker(ShardWorker worker) throws IOException {
+    if (backplane.isStopped()) {
+      throw Status.UNAVAILABLE.withDescription("backplane was stopped").asRuntimeException();
     }
-    throw Status.UNAVAILABLE.withDescription("backplane was stopped").asRuntimeException();
+    backplane.addWorker(worker);
   }
 
-  private void startFailsafeRegistration(Supplier<Boolean> isReadOnly) {
+  @VisibleForTesting
+  void recordFatalRegistrationFailure(Throwable failure) {
+    if (fatalRegistrationFailure.compareAndSet(null, failure)) {
+      log.log(SEVERE, "Worker registration failed; initiating shutdown", failure);
+      initiateShutdown();
+    }
+  }
+
+  @VisibleForTesting
+  @Nullable Throwable getFatalRegistrationFailure() {
+    return fatalRegistrationFailure.get();
+  }
+
+  @VisibleForTesting
+  int exitStatus() {
+    return fatalRegistrationFailure.get() != null ? 1 : 0;
+  }
+
+  @VisibleForTesting
+  Runnable createFailsafeRegistrationRunnable(Supplier<Boolean> isReadOnly) {
     String endpoint = configs.getWorker().getPublicName();
     ShardWorker.Builder worker = ShardWorker.newBuilder().setEndpoint(endpoint);
     worker.setWorkerType(configs.getWorker().getWorkerType());
     worker.setFirstRegisteredAt(loadWorkerStartTimeInMillis());
     int registrationIntervalMillis = 10000;
     int registrationOffsetMillis = registrationIntervalMillis * 3;
-    new Thread(
-            new Runnable() {
-              long workerRegistrationExpiresAt = 0;
+    return new Runnable() {
+      long workerRegistrationExpiresAt = 0;
 
-              ShardWorker nextRegistration(long now) {
-                return worker
-                    .setExpireAt(now + registrationOffsetMillis)
-                    .setReadOnly(isReadOnly.get())
-                    .build();
-              }
+      ShardWorker nextRegistration(long now) {
+        return worker
+            .setExpireAt(now + registrationOffsetMillis)
+            .setReadOnly(isReadOnly.get())
+            .build();
+      }
 
-              long nextInterval(long now) {
-                return now + registrationIntervalMillis;
-              }
+      long nextInterval(long now) {
+        return now + registrationIntervalMillis;
+      }
 
-              boolean isWorkerPausedFromNewWork() {
-                try {
-                  File pausedFile = new File(configs.getWorker().getRoot() + "/.paused");
-                  if (pausedFile.exists() && !isPaused) {
-                    isPaused = true;
-                    log.log(Level.INFO, "The current worker is paused from taking on new work!");
-                    context.prepareForGracefulShutdown();
-                    workerPausedMetric.inc();
-                  }
-                } catch (Exception e) {
-                  log.log(Level.WARNING, "Could not open .paused file.", e);
-                }
-                return isPaused;
-              }
+      boolean isWorkerPausedFromNewWork() {
+        try {
+          File pausedFile = new File(configs.getWorker().getRoot() + "/.paused");
+          if (pausedFile.exists() && !isPaused) {
+            isPaused = true;
+            log.log(Level.INFO, "The current worker is paused from taking on new work!");
+            context.prepareForGracefulShutdown();
+            workerPausedMetric.inc();
+          }
+        } catch (Exception e) {
+          log.log(Level.WARNING, "Could not open .paused file.", e);
+        }
+        return isPaused;
+      }
 
-              void registerIfExpired() {
-                long now = System.currentTimeMillis();
-                if (now >= workerRegistrationExpiresAt
-                    && !context.inGracefulShutdown()
-                    && !isWorkerPausedFromNewWork()) {
-                  // worker must be registered to match
-                  addWorker(nextRegistration(now));
-                  // update every 10 seconds
-                  workerRegistrationExpiresAt = nextInterval(now);
-                }
-              }
+      void registerIfExpired() throws IOException {
+        long now = System.currentTimeMillis();
+        if (now >= workerRegistrationExpiresAt
+            && !context.inGracefulShutdown()
+            && !isWorkerPausedFromNewWork()) {
+          // worker must be registered to match
+          addWorker(nextRegistration(now));
+          // update every 10 seconds
+          workerRegistrationExpiresAt = nextInterval(now);
+        }
+      }
 
-              @Override
-              public void run() {
-                try {
-                  while (server != null && !server.isShutdown()) {
-                    registerIfExpired();
-                    SECONDS.sleep(1);
-                  }
-                } catch (InterruptedException e) {
-                  // ignore
-                }
-              }
-            },
-            "Worker.failsafeRegistration")
+      @Override
+      public void run() {
+        try {
+          while (server != null && !server.isShutdown()) {
+            registerIfExpired();
+            SECONDS.sleep(1);
+          }
+        } catch (InterruptedException e) {
+          // ignore
+        } catch (Throwable t) {
+          recordFatalRegistrationFailure(t);
+        }
+      }
+    };
+  }
+
+  private void startFailsafeRegistration(Supplier<Boolean> isReadOnly) {
+    new Thread(createFailsafeRegistrationRunnable(isReadOnly), "Worker.failsafeRegistration")
         .start();
   }
 
@@ -1402,18 +1436,17 @@ public final class Worker extends LoggingMain {
     log.info("*** server shut down");
   }
 
-  public static void main(String[] args) throws Exception {
-    // Only log severe log messages from Netty. Otherwise it logs warnings that look like this:
-    //
-    // 170714 08:16:28.552:WT 18 [io.grpc.netty.NettyServerHandler.onStreamError] Stream Error
-    // io.netty.handler.codec.http2.Http2Exception$StreamException: Received DATA frame for an
-    // unknown stream 11369
-    nettyLogger.setLevel(SEVERE);
+  @FunctionalInterface
+  @VisibleForTesting
+  interface ThrowingRunnable {
+    void run() throws Exception;
+  }
 
-    configs = BuildfarmConfigs.loadWorkerConfigs(args);
-    Worker worker = new Worker();
+  @VisibleForTesting
+  static void run(ThrowingRunnable start, Worker worker, IntConsumer exitHandler)
+      throws InterruptedException {
     try {
-      worker.start();
+      start.run();
       worker.awaitTermination();
     } catch (IOException e) {
       log.severe(formatIOError(e));
@@ -1424,5 +1457,22 @@ public final class Worker extends LoggingMain {
     } finally {
       worker.stop();
     }
+    int exitStatus = worker.exitStatus();
+    if (exitStatus != 0) {
+      exitHandler.accept(exitStatus);
+    }
+  }
+
+  public static void main(String[] args) throws Exception {
+    // Only log severe log messages from Netty. Otherwise it logs warnings that look like this:
+    //
+    // 170714 08:16:28.552:WT 18 [io.grpc.netty.NettyServerHandler.onStreamError] Stream Error
+    // io.netty.handler.codec.http2.Http2Exception$StreamException: Received DATA frame for an
+    // unknown stream 11369
+    nettyLogger.setLevel(SEVERE);
+
+    configs = BuildfarmConfigs.loadWorkerConfigs(args);
+    Worker worker = new Worker();
+    run(worker::start, worker, System::exit);
   }
 }
