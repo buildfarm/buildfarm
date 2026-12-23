@@ -123,7 +123,10 @@ import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -1011,6 +1014,245 @@ public class ServerInstanceTest {
             .setQueuedOperationDigest(queuedOperationDigest)
             .build();
     instance.requeueOperation(queueEntry, Durations.fromSeconds(60)).get();
+  }
+
+  private build.buildfarm.v1test.Digest getBlobWithLocations(Set<String> locations)
+      throws Exception {
+    return getBlobWithLocations(shardWorkers("worker"), shardWorkers("worker"), locations);
+  }
+
+  private build.buildfarm.v1test.Digest getBlobWithLocations(
+      Collection<ShardWorker> cachedWorkers,
+      Collection<ShardWorker> liveWorkers,
+      Set<String> locations)
+      throws Exception {
+    when(mockBackplane.getStorageWorkers()).thenReturn(cachedWorkers);
+    when(mockBackplane.refreshStorageWorkers()).thenReturn(liveWorkers);
+    ByteString content = ByteString.copyFromUtf8("blob");
+    build.buildfarm.v1test.Digest digest = DIGEST_UTIL.compute(content);
+    provideBlob(digest, content);
+    when(mockBackplane.getBlobLocationSet(eq(digest))).thenReturn(locations);
+    instance.getBlob(
+        Compressor.Value.IDENTITY,
+        digest,
+        0,
+        digest.getSize(),
+        mock(ServerCallStreamObserver.class),
+        RequestMetadata.getDefaultInstance());
+    return digest;
+  }
+
+  @Test
+  public void getBlobPrunesInactiveLocationsWhenEnabled() throws Exception {
+    instance.getBuildFarmConfigs().getServer().setPruneInactiveBlobLocations(true);
+    try {
+      build.buildfarm.v1test.Digest digest =
+          getBlobWithLocations(ImmutableSet.of("worker", "departed-1", "departed-2"));
+      verify(mockBackplane, times(1)).refreshStorageWorkers();
+      verify(mockBackplane, times(1))
+          .adjustBlobLocations(
+              eq(digest), eq(ImmutableSet.of()), eq(ImmutableSet.of("departed-1", "departed-2")));
+    } finally {
+      instance.getBuildFarmConfigs().getServer().setPruneInactiveBlobLocations(false);
+    }
+  }
+
+  @Test
+  public void getBlobDoesNotPruneNewlyRegisteredWorkerMissingFromCachedWorkerSet()
+      throws Exception {
+    instance.getBuildFarmConfigs().getServer().setPruneInactiveBlobLocations(true);
+    try {
+      getBlobWithLocations(
+          shardWorkers("worker"),
+          shardWorkers("worker", "new-worker"),
+          ImmutableSet.of("worker", "new-worker"));
+      verify(mockBackplane, times(1)).refreshStorageWorkers();
+      verify(mockBackplane, never()).adjustBlobLocations(any(), any(), any());
+    } finally {
+      instance.getBuildFarmConfigs().getServer().setPruneInactiveBlobLocations(false);
+    }
+  }
+
+  @Test
+  public void getBlobPrunesOnlyGenuinelyInactiveWorkersAfterLiveRefresh() throws Exception {
+    instance.getBuildFarmConfigs().getServer().setPruneInactiveBlobLocations(true);
+    try {
+      build.buildfarm.v1test.Digest digest =
+          getBlobWithLocations(
+              shardWorkers("worker"),
+              shardWorkers("worker", "new-worker"),
+              ImmutableSet.of("worker", "new-worker", "departed-1"));
+      verify(mockBackplane, times(1)).refreshStorageWorkers();
+      verify(mockBackplane, times(1))
+          .adjustBlobLocations(
+              eq(digest), eq(ImmutableSet.of()), eq(ImmutableSet.of("departed-1")));
+    } finally {
+      instance.getBuildFarmConfigs().getServer().setPruneInactiveBlobLocations(false);
+    }
+  }
+
+  @Test
+  public void getBlobDoesNotRefreshStorageWorkersWhenAllLocationsAreActive() throws Exception {
+    instance.getBuildFarmConfigs().getServer().setPruneInactiveBlobLocations(true);
+    try {
+      getBlobWithLocations(ImmutableSet.of("worker"));
+      verify(mockBackplane, never()).refreshStorageWorkers();
+      verify(mockBackplane, never()).adjustBlobLocations(any(), any(), any());
+    } finally {
+      instance.getBuildFarmConfigs().getServer().setPruneInactiveBlobLocations(false);
+    }
+  }
+
+  @Test
+  public void getBlobDoesNotPruneWhenLiveStorageWorkersEmpty() throws Exception {
+    instance.getBuildFarmConfigs().getServer().setPruneInactiveBlobLocations(true);
+    try {
+      getBlobWithLocations(
+          shardWorkers("worker"), ImmutableList.of(), ImmutableSet.of("worker", "departed-1"));
+      verify(mockBackplane, times(1)).refreshStorageWorkers();
+      verify(mockBackplane, never()).adjustBlobLocations(any(), any(), any());
+    } finally {
+      instance.getBuildFarmConfigs().getServer().setPruneInactiveBlobLocations(false);
+    }
+  }
+
+  @Test
+  public void getBlobDoesNotPruneWhenRefreshStorageWorkersThrows() throws Exception {
+    instance.getBuildFarmConfigs().getServer().setPruneInactiveBlobLocations(true);
+    try {
+      when(mockBackplane.getStorageWorkers()).thenReturn(shardWorkers("worker"));
+      when(mockBackplane.refreshStorageWorkers()).thenThrow(new IOException("redis unavailable"));
+      ByteString content = ByteString.copyFromUtf8("blob");
+      build.buildfarm.v1test.Digest digest = DIGEST_UTIL.compute(content);
+      provideBlob(digest, content);
+      when(mockBackplane.getBlobLocationSet(eq(digest)))
+          .thenReturn(ImmutableSet.of("worker", "departed-1"));
+      instance.getBlob(
+          Compressor.Value.IDENTITY,
+          digest,
+          0,
+          digest.getSize(),
+          mock(ServerCallStreamObserver.class),
+          RequestMetadata.getDefaultInstance());
+      verify(mockBackplane, times(1)).refreshStorageWorkers();
+      verify(mockBackplane, never()).adjustBlobLocations(any(), any(), any());
+    } finally {
+      instance.getBuildFarmConfigs().getServer().setPruneInactiveBlobLocations(false);
+    }
+  }
+
+  @Test
+  public void getBlobKeepsLocationsWhenPruningDisabled() throws Exception {
+    getBlobWithLocations(ImmutableSet.of("worker", "departed-1"));
+    verify(mockBackplane, never()).refreshStorageWorkers();
+    verify(mockBackplane, never()).adjustBlobLocations(any(), any(), any());
+  }
+
+  @Test
+  public void getBlobDoesNotPruneWithoutStorageWorkers() throws Exception {
+    instance.getBuildFarmConfigs().getServer().setPruneInactiveBlobLocations(true);
+    try {
+      when(mockBackplane.getStorageWorkers()).thenReturn(ImmutableList.of());
+      ByteString content = ByteString.copyFromUtf8("blob");
+      build.buildfarm.v1test.Digest digest = DIGEST_UTIL.compute(content);
+      when(mockBackplane.getBlobLocationSet(eq(digest))).thenReturn(ImmutableSet.of("departed-1"));
+      instance.getBlob(
+          Compressor.Value.IDENTITY,
+          digest,
+          0,
+          digest.getSize(),
+          mock(ServerCallStreamObserver.class),
+          RequestMetadata.getDefaultInstance());
+      verify(mockBackplane, never()).refreshStorageWorkers();
+      verify(mockBackplane, never())
+          .adjustBlobLocations(
+              eq(digest), eq(ImmutableSet.of()), eq(ImmutableSet.of("departed-1")));
+    } finally {
+      instance.getBuildFarmConfigs().getServer().setPruneInactiveBlobLocations(false);
+    }
+  }
+
+  @Test
+  public void getBlobDeduplicatesConcurrentPrunesForSameDigest() throws Exception {
+    instance.getBuildFarmConfigs().getServer().setPruneInactiveBlobLocations(true);
+    ExecutorService executor1 = newSingleThreadExecutor();
+    ExecutorService executor2 = newSingleThreadExecutor();
+    CountDownLatch pruneEntered = new CountDownLatch(1);
+    CountDownLatch releasePrune = new CountDownLatch(1);
+    CountDownLatch secondReadDone = new CountDownLatch(1);
+    try {
+      build.buildfarm.v1test.Digest digest =
+          DIGEST_UTIL.compute(ByteString.copyFromUtf8("concurrent-prune-content"));
+      when(mockBackplane.getStorageWorkers()).thenReturn(shardWorkers("worker"));
+      when(mockBackplane.refreshStorageWorkers()).thenReturn(shardWorkers("worker"));
+      when(mockBackplane.getBlobLocationSet(digest))
+          .thenReturn(ImmutableSet.of("worker", "departed-1", "departed-2"));
+      when(mockInstanceLoader.load(eq("worker"))).thenReturn(mockWorkerInstance);
+      doAnswer(
+              inv -> {
+                pruneEntered.countDown();
+                releasePrune.await(5, SECONDS);
+                return null;
+              })
+          .when(mockBackplane)
+          .adjustBlobLocations(
+              eq(digest), eq(ImmutableSet.of()), eq(ImmutableSet.of("departed-1", "departed-2")));
+
+      Future<?> firstRead =
+          executor1.submit(
+              () ->
+                  instance.getBlob(
+                      Compressor.Value.IDENTITY,
+                      digest,
+                      0,
+                      digest.getSize(),
+                      mock(ServerCallStreamObserver.class),
+                      RequestMetadata.getDefaultInstance()));
+
+      assertThat(pruneEntered.await(5, SECONDS)).isTrue();
+
+      Future<?> secondRead =
+          executor2.submit(
+              () -> {
+                instance.getBlob(
+                    Compressor.Value.IDENTITY,
+                    digest,
+                    0,
+                    digest.getSize(),
+                    mock(ServerCallStreamObserver.class),
+                    RequestMetadata.getDefaultInstance());
+                secondReadDone.countDown();
+              });
+
+      assertThat(secondReadDone.await(1, SECONDS)).isTrue();
+      secondRead.get(5, SECONDS);
+
+      releasePrune.countDown();
+      firstRead.get(5, SECONDS);
+
+      verify(mockBackplane, times(1)).refreshStorageWorkers();
+      verify(mockBackplane, times(1))
+          .adjustBlobLocations(
+              eq(digest), eq(ImmutableSet.of()), eq(ImmutableSet.of("departed-1", "departed-2")));
+
+      // After the in-flight prune finishes, a subsequent dirty read can prune again.
+      instance.getBlob(
+          Compressor.Value.IDENTITY,
+          digest,
+          0,
+          digest.getSize(),
+          mock(ServerCallStreamObserver.class),
+          RequestMetadata.getDefaultInstance());
+      verify(mockBackplane, times(2)).refreshStorageWorkers();
+      verify(mockBackplane, times(2))
+          .adjustBlobLocations(
+              eq(digest), eq(ImmutableSet.of()), eq(ImmutableSet.of("departed-1", "departed-2")));
+    } finally {
+      releasePrune.countDown();
+      executor1.shutdownNow();
+      executor2.shutdownNow();
+      instance.getBuildFarmConfigs().getServer().setPruneInactiveBlobLocations(false);
+    }
   }
 
   @Test

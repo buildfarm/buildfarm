@@ -18,7 +18,9 @@ import build.buildfarm.common.DigestUtil;
 import build.buildfarm.common.redis.ScanCount;
 import build.buildfarm.v1test.Digest;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Iterables;
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import redis.clients.jedis.AbstractPipeline;
@@ -32,6 +34,7 @@ import redis.clients.jedis.UnifiedJedis;
  */
 public class JedisCasWorkerMap implements CasWorkerMap {
   private static final int PIPELINE_CHUNK_MAX = 10000;
+  static final int ADJUST_BATCH_SIZE = 1000;
 
   private final UnifiedJedis jedis;
 
@@ -76,11 +79,15 @@ public class JedisCasWorkerMap implements CasWorkerMap {
   @Override
   public void adjust(Digest blobDigest, Set<String> addWorkers, Set<String> removeWorkers) {
     String key = redisCasKey(blobDigest);
-    for (String workerName : addWorkers) {
-      jedis.sadd(key, workerName);
+    if (!addWorkers.isEmpty()) {
+      for (List<String> batch : Iterables.partition(addWorkers, ADJUST_BATCH_SIZE)) {
+        jedis.sadd(key, batch.toArray(new String[0]));
+      }
     }
-    for (String workerName : removeWorkers) {
-      jedis.srem(key, workerName);
+    if (!removeWorkers.isEmpty()) {
+      for (List<String> batch : Iterables.partition(removeWorkers, ADJUST_BATCH_SIZE)) {
+        jedis.srem(key, batch.toArray(new String[0]));
+      }
     }
     jedis.expire(key, keyExpiration_s);
   }

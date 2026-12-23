@@ -128,6 +128,15 @@ public interface Backplane {
   /** Returns the entry iterable of all active storage workers. */
   Collection<ShardWorker> getStorageWorkers() throws IOException;
 
+  /**
+   * Returns a live snapshot of all active storage workers fetched after this call begins, bypassing
+   * any cached worker set. Concurrent callers may share a single refresh that starts after they
+   * arrive, but never reuse a fetch started beforehand.
+   */
+  default Collection<ShardWorker> refreshStorageWorkers() throws IOException {
+    return getStorageWorkers();
+  }
+
   // TODO this is just a namespace, but kind of jank for just digest function as a string...
   /**
    * The AC stores full ActionResult objects in a hash map where the key is the digest of the action

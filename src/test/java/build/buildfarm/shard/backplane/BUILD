@@ -146,6 +146,7 @@ java_test(
         "//src/test/java/build/buildfarm:test_runner",
         "@buildfarm_maven//:com_github_fppt_jedis_mock",
         "@buildfarm_maven//:com_google_truth_truth",
+        "@buildfarm_maven//:org_mockito_mockito_core",
         "@buildfarm_maven//:redis_clients_jedis",
     ],
 )
