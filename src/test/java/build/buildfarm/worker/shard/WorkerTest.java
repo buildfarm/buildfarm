@@ -277,9 +277,46 @@ public class WorkerTest {
 
     Worker worker = new Worker(backplane, context, server, pipeline, matchStage);
     worker.initiateShutdown();
+    worker.recordFatalRegistrationFailure(
+        new JedisClusterException("CLUSTERDOWN The cluster is down"));
     worker.createFailsafeRegistrationRunnable(() -> false).run();
 
     assertThat(worker.getFatalRegistrationFailure()).isNull();
     assertThat(worker.exitStatus()).isEqualTo(0);
+  }
+
+  @Test
+  public void runWithGracefulShutdownEnabledDoesNotThrowNpeAfterPipelineJoin() throws Exception {
+    BuildfarmConfigs configs = BuildfarmConfigs.getInstance();
+    int originalGracefulShutdown = configs.getWorker().getGracefulShutdownSeconds();
+    configs.getWorker().setGracefulShutdownSeconds(1);
+    try {
+      Backplane backplane = mock(Backplane.class);
+      ShardWorkerContext context = mock(ShardWorkerContext.class);
+      Server server = mock(Server.class);
+      Pipeline pipeline = mock(Pipeline.class);
+      PipelineStage matchStage = mock(PipelineStage.class);
+      when(backplane.isStopped()).thenReturn(false);
+      when(context.inGracefulShutdown()).thenReturn(false);
+      when(server.isShutdown()).thenReturn(false);
+      when(server.isTerminated()).thenReturn(false);
+      when(server.awaitTermination(anyLong(), any(TimeUnit.class))).thenReturn(true);
+      doThrow(new JedisClusterException("CLUSTERDOWN The cluster is down"))
+          .when(backplane)
+          .addWorker(any());
+
+      Worker worker = new Worker(backplane, context, server, pipeline, matchStage);
+      List<Integer> exitCodes = new ArrayList<>();
+      Worker.run(
+          () -> worker.createFailsafeRegistrationRunnable(() -> false).run(),
+          worker,
+          exitCodes::add);
+
+      verify(pipeline).join();
+      verify(backplane).stop();
+      assertThat(exitCodes).containsExactly(1);
+    } finally {
+      configs.getWorker().setGracefulShutdownSeconds(originalGracefulShutdown);
+    }
   }
 }

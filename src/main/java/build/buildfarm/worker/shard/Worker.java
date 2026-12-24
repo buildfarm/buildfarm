@@ -258,17 +258,20 @@ public final class Worker extends LoggingMain {
       log.info(
           "Graceful Shutdown - The current worker will not be registered again and should be"
               + " shutdown gracefully!");
-      context.prepareForGracefulShutdown();
+      if (context != null) {
+        context.prepareForGracefulShutdown();
+      }
       int scanRate = 30; // check every 30 seconds
       int timeWaited = 0;
       int timeOut = configs.getWorker().getGracefulShutdownSeconds();
+      Pipeline currentPipeline = pipeline;
       try {
-        if (pipeline.isEmpty()) {
+        if (currentPipeline == null || currentPipeline.isEmpty()) {
           log.info("Graceful Shutdown - no work in the pipeline.");
         } else {
           log.info("Graceful Shutdown - waiting for executions to finish.");
         }
-        while (!pipeline.isEmpty() && timeWaited < timeOut) {
+        while (currentPipeline != null && !currentPipeline.isEmpty() && timeWaited < timeOut) {
           SECONDS.sleep(scanRate);
           timeWaited += scanRate;
           log.info(
@@ -283,7 +286,7 @@ public final class Worker extends LoggingMain {
             String.format(
                 "Graceful Shutdown - It took the worker %d seconds to %s",
                 timeWaited,
-                pipeline.isEmpty()
+                (currentPipeline == null || currentPipeline.isEmpty())
                     ? "finish all actions"
                     : "gracefully shutdown but still cannot finish all actions"));
       }
@@ -750,7 +753,7 @@ public final class Worker extends LoggingMain {
 
   @VisibleForTesting
   void recordFatalRegistrationFailure(Throwable failure) {
-    if (shutdownInitiated.get()) {
+    if (!shutdownInitiated.compareAndSet(false, true)) {
       return;
     }
     if (fatalRegistrationFailure.compareAndSet(null, failure)) {
@@ -809,6 +812,7 @@ public final class Worker extends LoggingMain {
       void registerIfExpired() throws IOException {
         long now = System.currentTimeMillis();
         if (now >= workerRegistrationExpiresAt
+            && !shutdownInitiated.get()
             && !context.inGracefulShutdown()
             && !isWorkerPausedFromNewWork()) {
           // worker must be registered to match
@@ -821,7 +825,7 @@ public final class Worker extends LoggingMain {
       @Override
       public void run() {
         try {
-          while (server != null && !server.isShutdown()) {
+          while (server != null && !server.isShutdown() && !shutdownInitiated.get()) {
             registerIfExpired();
             SECONDS.sleep(1);
           }
@@ -1343,6 +1347,7 @@ public final class Worker extends LoggingMain {
   }
 
   public void initiateShutdown() {
+    shutdownInitiated.set(true);
     if (context != null) {
       context.prepareForGracefulShutdown();
     }
@@ -1352,7 +1357,6 @@ public final class Worker extends LoggingMain {
     if (server != null) {
       server.shutdown();
     }
-    shutdownInitiated.set(true);
   }
 
   private synchronized void awaitRelease() throws InterruptedException {
@@ -1371,6 +1375,7 @@ public final class Worker extends LoggingMain {
   }
 
   private void shutdown() throws InterruptedException {
+    shutdownInitiated.set(true);
     log.info("*** shutting down gRPC server since JVM is shutting down");
     prepareWorkerForGracefulShutdown();
     // Clean-up any cgroups that were possibly created/mutated.
