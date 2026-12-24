@@ -41,6 +41,7 @@ import build.buildfarm.common.config.BuildfarmConfigs;
 import build.buildfarm.common.function.InterruptingRunnable;
 import build.buildfarm.common.redis.BalancedRedisQueue.BalancedQueueEntry;
 import build.buildfarm.common.redis.Codec;
+import build.buildfarm.common.redis.LeaderElection;
 import build.buildfarm.common.redis.RedisClient;
 import build.buildfarm.common.redis.Unified;
 import build.buildfarm.shard.backplane.ExecutionQueue.ExecutionQueueEntry;
@@ -79,6 +80,8 @@ import com.google.protobuf.util.Timestamps;
 import com.google.rpc.Code;
 import com.google.rpc.Status;
 import io.grpc.Deadline;
+import io.opentelemetry.instrumentation.annotations.SpanAttribute;
+import io.opentelemetry.instrumentation.annotations.WithSpan;
 import java.io.IOException;
 import java.time.Instant;
 import java.util.AbstractMap;
@@ -102,6 +105,7 @@ import lombok.extern.java.Log;
 import org.jspecify.annotations.Nullable;
 import redis.clients.jedis.AbstractPipeline;
 import redis.clients.jedis.UnifiedJedis;
+import redis.clients.jedis.exceptions.JedisException;
 
 @Log
 public class RedisShardBackplane implements Backplane {
@@ -117,6 +121,8 @@ public class RedisShardBackplane implements Backplane {
   private final Supplier<UnifiedJedis> jedisClusterFactory;
   private final Codec codec;
 
+  private volatile @Nullable LeaderElection leaderElection = null;
+  private @Nullable String clientPublicName = null;
   private @Nullable InterruptingRunnable onUnsubscribe = null;
   private Thread subscriptionThread = null;
   private Thread failsafeOperationThread = null;
@@ -494,6 +500,7 @@ public class RedisShardBackplane implements Backplane {
       throws IOException {
     this.client = client;
     this.state = state;
+    this.clientPublicName = clientPublicName;
     if (subscribeToBackplane) {
       startSubscriptionThread(onWorkerRemoved);
     }
@@ -547,10 +554,17 @@ public class RedisShardBackplane implements Backplane {
         log.log(Level.WARNING, "subscriberService has not stopped");
       }
     }
-    if (client != null) {
-      client.close();
-      client = null;
-      log.log(Level.FINER, "client has been closed");
+    synchronized (this) {
+      if (leaderElection != null) {
+        leaderElection.close();
+        leaderElection = null;
+        log.log(Level.FINER, "leaderElection has been closed");
+      }
+      if (client != null) {
+        client.close();
+        client = null;
+        log.log(Level.FINER, "client has been closed");
+      }
     }
   }
 
@@ -558,6 +572,69 @@ public class RedisShardBackplane implements Backplane {
   @Override
   public boolean isStopped() {
     return client.isClosed();
+  }
+
+  @VisibleForTesting
+  @Nullable LeaderElection getLeaderElection() {
+    return leaderElection;
+  }
+
+  private LeaderElection getOrCreateLeaderElection() throws IOException {
+    LeaderElection election = leaderElection;
+    if (election == null) {
+      synchronized (this) {
+        if (client == null || client.isClosed()) {
+          throw new IOException("backplane is stopped");
+        }
+        election = leaderElection;
+        if (election == null) {
+          election = new LeaderElection(clientPublicName);
+          leaderElection = election;
+        }
+      }
+    }
+    return election;
+  }
+
+  private <T> T callForLeaderElection(RedisClient.JedisContext<T> context) throws IOException {
+    try {
+      return client.call(context);
+    } catch (JedisException e) {
+      throw new IOException(e);
+    }
+  }
+
+  @WithSpan
+  @Override
+  public boolean tryBecomeLeader(@SpanAttribute("electionKey") String electionKey)
+      throws IOException {
+    return callForLeaderElection(
+        jedis -> getOrCreateLeaderElection().tryBecomeLeader(jedis, electionKey));
+  }
+
+  @WithSpan
+  @Override
+  public boolean isLeader(@SpanAttribute("electionKey") String electionKey) throws IOException {
+    LeaderElection election = leaderElection;
+    if (election == null) {
+      return false;
+    }
+    return callForLeaderElection(jedis -> election.isLeader(jedis, electionKey));
+  }
+
+  @WithSpan
+  @Override
+  public void resignLeadership(@SpanAttribute("electionKey") String electionKey)
+      throws IOException {
+    LeaderElection election = leaderElection;
+    if (election == null) {
+      return;
+    }
+    callForLeaderElection(
+        jedis -> {
+          election.stopParticipating(jedis, electionKey);
+          return null;
+        });
   }
 
   @Override

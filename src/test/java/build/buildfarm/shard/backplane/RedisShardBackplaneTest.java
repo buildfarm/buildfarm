@@ -15,6 +15,8 @@
 package build.buildfarm.shard.backplane;
 
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assert.assertThrows;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.doReturn;
@@ -80,6 +82,8 @@ import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 import redis.clients.jedis.AbstractPipeline;
 import redis.clients.jedis.UnifiedJedis;
+import redis.clients.jedis.exceptions.JedisDataException;
+import redis.clients.jedis.params.SetParams;
 
 @RunWith(JUnit4.class)
 public class RedisShardBackplaneTest {
@@ -709,5 +713,59 @@ public class RedisShardBackplaneTest {
             "",
             ShardCodec.DEFAULT_CODEC.worker().print(shardWorker));
     verify(jedis, times(1)).publish(anyString(), anyString());
+  }
+
+  @Test
+  public void leaderElectionIsLazilyInitialized() throws Exception {
+    UnifiedJedis jedis = mock(UnifiedJedis.class);
+    when(jedis.set(anyString(), anyString(), any(SetParams.class))).thenReturn("OK");
+    RedisShardBackplane backplane = createBackplane("lazy-leader-election-test");
+    backplane.start(
+        new RedisClient(jedis), new DistributedState(), "startTime/test:0000", name -> {});
+    try {
+      assertThat(backplane.getLeaderElection()).isNull();
+      assertThat(backplane.isLeader("dispatchedmonitor")).isFalse();
+      backplane.resignLeadership("dispatchedmonitor");
+      assertThat(backplane.getLeaderElection()).isNull();
+
+      assertThat(backplane.tryBecomeLeader("dispatchedmonitor")).isTrue();
+      assertThat(backplane.getLeaderElection()).isNotNull();
+    } finally {
+      backplane.stop();
+    }
+    assertThat(backplane.getLeaderElection()).isNull();
+  }
+
+  @Test
+  public void leaderElectionTranslatesJedisDataExceptionToIOException() throws Exception {
+    UnifiedJedis jedis = mock(UnifiedJedis.class);
+    when(jedis.set(anyString(), anyString(), any(SetParams.class)))
+        .thenThrow(new JedisDataException("NOPERM user cannot run SET"));
+    RedisShardBackplane backplane = createBackplane("leader-election-exception-test");
+    backplane.start(
+        new RedisClient(jedis), new DistributedState(), "startTime/test:0000", name -> {});
+    try {
+      assertThrows(IOException.class, () -> backplane.tryBecomeLeader("dispatchedmonitor"));
+      assertThrows(IOException.class, () -> backplane.isLeader("dispatchedmonitor"));
+    } finally {
+      backplane.stop();
+    }
+  }
+
+  @Test
+  public void resignLeadershipStopsParticipating() throws Exception {
+    UnifiedJedis jedis = mock(UnifiedJedis.class);
+    when(jedis.set(anyString(), anyString(), any(SetParams.class))).thenReturn("OK");
+    when(jedis.eval(anyString(), anyList(), anyList())).thenReturn(1L);
+    RedisShardBackplane backplane = createBackplane("resign-leadership-test");
+    backplane.start(
+        new RedisClient(jedis), new DistributedState(), "startTime/test:0000", name -> {});
+    try {
+      assertThat(backplane.tryBecomeLeader("dispatchedmonitor")).isTrue();
+      backplane.resignLeadership("dispatchedmonitor");
+      assertThat(backplane.isLeader("dispatchedmonitor")).isFalse();
+    } finally {
+      backplane.stop();
+    }
   }
 }
