@@ -80,6 +80,7 @@
     "javax.annotation:javax.annotation-api": 1286517389,
     "junit:junit": -652553691,
     "me.dinowernli:java-grpc-prometheus": 103707409,
+    "net.java.dev.jna:jna-platform": 1235639073,
     "net.javacrumbs.future-converter:future-converter-java8-guava": -265885626,
     "net.jcip:jcip-annotations": -895865523,
     "org.apache.commons:commons-compress": -1289113474,
