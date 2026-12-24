@@ -23,6 +23,7 @@ import java.net.SocketTimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import redis.clients.jedis.UnifiedJedis;
+import redis.clients.jedis.exceptions.JedisClusterException;
 import redis.clients.jedis.exceptions.JedisClusterOperationException;
 import redis.clients.jedis.exceptions.JedisConnectionException;
 import redis.clients.jedis.exceptions.JedisDataException;
@@ -30,6 +31,7 @@ import redis.clients.jedis.exceptions.JedisException;
 
 public class RedisClient implements Closeable {
   private static final String MISCONF_RESPONSE = "MISCONF";
+  private static final String CLUSTERDOWN_RESPONSE = "CLUSTERDOWN";
 
   @FunctionalInterface
   public interface JedisContext<T> {
@@ -114,8 +116,13 @@ public class RedisClient implements Closeable {
       try {
         return withJedis.run(jedis);
       } catch (JedisDataException e) {
-        if (e.getMessage().startsWith(MISCONF_RESPONSE)) {
+        if (e.getMessage() != null && e.getMessage().startsWith(MISCONF_RESPONSE)) {
           throw new JedisMisconfigurationException(e.getMessage());
+        }
+        if (e instanceof JedisClusterException
+            && e.getMessage() != null
+            && e.getMessage().startsWith(CLUSTERDOWN_RESPONSE)) {
+          throw new IOException(Status.UNAVAILABLE.withCause(e).asException());
         }
         throw e;
       }
