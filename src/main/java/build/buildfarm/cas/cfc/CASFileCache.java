@@ -109,7 +109,6 @@ import java.net.URI;
 import java.net.URISyntaxException;
 import java.nio.channels.ClosedByInterruptException;
 import java.nio.channels.ClosedChannelException;
-import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.FileStore;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
@@ -1936,15 +1935,17 @@ public abstract class CASFileCache implements ContentAddressableStorage {
         || e instanceof ClosedByInterruptException;
   }
 
-  protected Entry safeStorageInsertion(String key, Entry entry) {
-    Lock lock;
+  private Lock getKeyLock(String key) {
     try {
-      lock = keyLocks.get(key);
+      return keyLocks.get(key);
     } catch (ExecutionException e) {
       // impossible without exception instantiating lock
       throw new RuntimeException(e.getCause());
     }
+  }
 
+  protected Entry safeStorageInsertion(String key, Entry entry) {
+    Lock lock = getKeyLock(key);
     lock.lock();
     try {
       return storage.putIfAbsent(key, entry);
@@ -2788,46 +2789,52 @@ public abstract class CASFileCache implements ContentAddressableStorage {
           throw e;
         }
 
+        Path targetPath = CASFileCache.this.getPath(actual, key);
         Entry entry = new Entry(key, blobSizeInBytes, Deadline.after(10, SECONDS));
 
-        Entry existingEntry = null;
         boolean inserted = false;
+        boolean referenced = false;
         try {
-          // acquire the key lock
-          fileStoreMover.move(writePath, CASFileCache.this.getPath(actual, key));
-          existingEntry = safeStorageInsertion(key, entry);
-          inserted = existingEntry == null;
-        } catch (FileAlreadyExistsException e) {
-          log.log(Level.FINER, "file already exists for " + key + ", nonexistent entry will fail");
-        } finally {
-          Files.deleteIfExists(writePath);
-          if (!inserted) {
-            dischargeAndNotify(writeKey, blobSizeInBytes);
-          }
-        }
-
-        int attempts = 10;
-        if (!inserted) {
-          while (existingEntry == null && attempts-- != 0) {
-            existingEntry = storage.get(key);
+          Lock lock = getKeyLock(key);
+          while (!inserted && !referenced) {
+            // Check and acquire a reference outside keyLocks to preserve lock ordering
+            // (this -> keyLocks, matching safeStorageRemoval callers such as expireEntry).
+            if (referenceIfExists(key)) {
+              referenced = true;
+              break;
+            }
+            lock.lock();
             try {
-              MILLISECONDS.sleep(10);
-            } catch (InterruptedException intEx) {
-              throw new IOException(intEx);
+              if (storage.get(key) == null) {
+                fileStoreMover.move(writePath, targetPath);
+                Entry existingEntry = storage.putIfAbsent(key, entry);
+                inserted = existingEntry == null;
+              }
+            } finally {
+              lock.unlock();
             }
           }
-
-          if (existingEntry == null) {
-            throw new IOException("existing entry did not appear for " + key);
+        } finally {
+          try {
+            deleteWritePath(writePath);
+          } catch (IOException | RuntimeException e) {
+            if (referenced) {
+              try {
+                decrementReference(key);
+              } catch (IOException | RuntimeException suppressed) {
+                e.addSuppressed(suppressed);
+              }
+            }
+            throw e;
+          } finally {
+            if (!inserted) {
+              dischargeAndNotify(writeKey, blobSizeInBytes);
+            }
           }
         }
 
-        if (existingEntry != null) {
+        if (referenced) {
           log.log(Level.FINER, "lost the race to insert " + key);
-          if (!referenceIfExists(key)) {
-            // we would lose our accountability and have a presumed reference if we returned
-            throw new IllegalStateException("storage conflict with existing key for " + key);
-          }
         } else if (writeWinner.get()) {
           log.log(Level.FINER, "won the race to insert " + key);
           try {
@@ -2840,6 +2847,11 @@ public abstract class CASFileCache implements ContentAddressableStorage {
         }
       }
     };
+  }
+
+  @VisibleForTesting
+  protected void deleteWritePath(Path writePath) throws IOException {
+    Files.deleteIfExists(writePath);
   }
 
   @VisibleForTesting

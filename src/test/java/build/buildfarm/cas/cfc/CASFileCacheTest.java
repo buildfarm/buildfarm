@@ -2066,6 +2066,206 @@ class CASFileCacheTest {
     assertThat(smallEntryCache.size()).isEqualTo(estimateSizeOnDisk(1500));
   }
 
+  @Test
+  public void commitRecoversWhenExistingEntryEvictedBeforeReference() throws Exception {
+    ByteString targetContent = ByteString.copyFromUtf8("duplicate writer blob");
+    Digest targetDigest = DIGEST_UTIL.compute(targetContent);
+    String targetKey = CASFileCache.getKey(targetDigest, /* isExecutable= */ false);
+
+    // 5 blocks (20480 bytes): with targetContent (1 block) and paddingBlob (1 block) both
+    // unreferenced in the 6-block (24576-byte) cache, putting this blob always evicts targetKey
+    // (oldest in LRU) whether or not the duplicate writer still holds its 1-block reservation.
+    Blob paddingBlob = new Blob(ByteString.copyFromUtf8("padding blob"), DIGEST_UTIL);
+    byte[] evictingData = new byte[17000];
+    Arrays.fill(evictingData, (byte) 7);
+    Blob evictingBlob = new Blob(ByteString.copyFrom(evictingData), DIGEST_UTIL);
+
+    CountDownLatch duplicateWriterStarted = new CountDownLatch(1);
+    CountDownLatch releaseDuplicateWriter = new CountDownLatch(1);
+    AtomicBoolean pauseNextFetch = new AtomicBoolean(true);
+    AtomicBoolean evictBeforeReference = new AtomicBoolean(false);
+    ConcurrentMap<String, Entry> localStorage = Maps.newConcurrentMap();
+
+    CASFileCache raceCache =
+        new DirectoryEntryCFC(
+            root.resolve("commit-eviction-race"),
+            /* maxSizeInBytes= */ 24576,
+            /* maxEntrySizeInBytes= */ 24576,
+            /* hexBucketLevels= */ 1,
+            expireService,
+            /* accessRecorder= */ directExecutor(),
+            localStorage,
+            /* zstdBufferPool= */ null,
+            /* onPut= */ digest -> {},
+            /* onExpire= */ digests -> {},
+            /* delegate= */ null,
+            /* delegateSkipLoad= */ false,
+            (compressor, digest, offset) -> {
+              checkArgument(compressor == Compressor.Value.IDENTITY);
+              assertThat(digest).isEqualTo(targetDigest);
+              if (pauseNextFetch.compareAndSet(true, false)) {
+                duplicateWriterStarted.countDown();
+                try {
+                  assertThat(releaseDuplicateWriter.await(5, SECONDS)).isTrue();
+                } catch (InterruptedException e) {
+                  Thread.currentThread().interrupt();
+                  throw new IOException(e);
+                }
+              }
+              return targetContent.substring((int) offset).newInput();
+            }) {
+          @Override
+          protected boolean referenceIfExists(String key) throws IOException {
+            if (key.equals(targetKey) && evictBeforeReference.compareAndSet(true, false)) {
+              try {
+                put(evictingBlob);
+              } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException(e);
+              }
+            }
+            return super.referenceIfExists(key);
+          }
+        };
+    raceCache.initializeRootDirectory();
+    raceCache.setBlockSizeForTesting(TEST_BLOCK_SIZE);
+
+    Future<CASFileCache.PathResult> duplicatePut =
+        putService.submit(() -> raceCache.put(targetDigest, /* isExecutable= */ false));
+    try {
+      // Wait until the duplicate writer has reserved space and opened its temp write file.
+      assertThat(duplicateWriterStarted.await(5, SECONDS)).isTrue();
+
+      // Winning writer populates targetKey and releases its reference so the entry is evictable.
+      Path winningPath = raceCache.put(targetDigest, /* isExecutable= */ false).path();
+      raceCache.decrementReference(targetKey);
+      // Add a second unreferenced entry after targetKey so targetKey stays oldest in the LRU.
+      raceCache.put(paddingBlob);
+
+      // Arm eviction right before the duplicate writer checks referenceIfExists during commit().
+      evictBeforeReference.set(true);
+      releaseDuplicateWriter.countDown();
+
+      CASFileCache.PathResult duplicateResult = duplicatePut.get(5, SECONDS);
+      assertThat(duplicateResult.path().equals(winningPath)).isTrue();
+      assertThat(Files.exists(winningPath)).isTrue();
+      assertThat(ByteString.copyFrom(Files.readAllBytes(winningPath))).isEqualTo(targetContent);
+
+      Entry entry = localStorage.get(targetKey);
+      assertThat(entry).isNotNull();
+      assertThat(entry.referenceCount).isEqualTo(1);
+
+      // No leftover temporary write files and exact space accounting (no leaked reservation).
+      try (DirectoryStream<Path> tempFiles =
+          Files.newDirectoryStream(winningPath.getParent(), targetKey + ".*")) {
+        assertThat(tempFiles).isEmpty();
+      }
+      assertThat(raceCache.size())
+          .isEqualTo(
+              estimateSizeOnDisk(targetContent.size()) + estimateSizeOnDisk(evictingData.length));
+
+      raceCache.decrementReference(targetKey);
+      assertThat(entry.referenceCount).isEqualTo(0);
+    } finally {
+      releaseDuplicateWriter.countDown();
+    }
+  }
+
+  @Test
+  public void commitDecrementsReferenceWhenDeleteWritePathFails() throws Exception {
+    ByteString targetContent = ByteString.copyFromUtf8("delete writePath failure blob");
+    Digest targetDigest = DIGEST_UTIL.compute(targetContent);
+    String targetKey = CASFileCache.getKey(targetDigest, /* isExecutable= */ false);
+
+    CountDownLatch duplicateWriterStarted = new CountDownLatch(1);
+    CountDownLatch releaseDuplicateWriter = new CountDownLatch(1);
+    AtomicBoolean pauseNextFetch = new AtomicBoolean(true);
+    AtomicBoolean failDelete = new AtomicBoolean(false);
+    AtomicBoolean failDecrement = new AtomicBoolean(false);
+    ConcurrentMap<String, Entry> localStorage = Maps.newConcurrentMap();
+
+    CASFileCache failureCache =
+        new DirectoryEntryCFC(
+            root.resolve("commit-delete-failure"),
+            /* maxSizeInBytes= */ 24576,
+            /* maxEntrySizeInBytes= */ 24576,
+            /* hexBucketLevels= */ 1,
+            expireService,
+            /* accessRecorder= */ directExecutor(),
+            localStorage,
+            /* zstdBufferPool= */ null,
+            /* onPut= */ digest -> {},
+            /* onExpire= */ digests -> {},
+            /* delegate= */ null,
+            /* delegateSkipLoad= */ false,
+            (compressor, digest, offset) -> {
+              checkArgument(compressor == Compressor.Value.IDENTITY);
+              if (pauseNextFetch.compareAndSet(true, false)) {
+                duplicateWriterStarted.countDown();
+                try {
+                  assertThat(releaseDuplicateWriter.await(5, SECONDS)).isTrue();
+                } catch (InterruptedException e) {
+                  Thread.currentThread().interrupt();
+                  throw new IOException(e);
+                }
+              }
+              return targetContent.substring((int) offset).newInput();
+            }) {
+          @Override
+          protected void deleteWritePath(Path writePath) throws IOException {
+            if (failDelete.get()) {
+              super.deleteWritePath(writePath);
+              throw new IOException("simulated writePath delete failure");
+            }
+            super.deleteWritePath(writePath);
+          }
+
+          @Override
+          public synchronized void decrementReference(String inputFile) throws IOException {
+            if (failDecrement.compareAndSet(true, false)) {
+              super.decrementReference(inputFile);
+              throw new IOException("simulated decrementReference failure");
+            }
+            super.decrementReference(inputFile);
+          }
+        };
+    failureCache.initializeRootDirectory();
+    failureCache.setBlockSizeForTesting(TEST_BLOCK_SIZE);
+
+    Future<CASFileCache.PathResult> duplicatePut =
+        putService.submit(() -> failureCache.put(targetDigest, /* isExecutable= */ false));
+    try {
+      assertThat(duplicateWriterStarted.await(5, SECONDS)).isTrue();
+
+      // Winning writer populates targetKey and releases its reference.
+      failureCache.put(targetDigest, /* isExecutable= */ false);
+      failureCache.decrementReference(targetKey);
+      Entry entry = localStorage.get(targetKey);
+      assertThat(entry).isNotNull();
+      assertThat(entry.referenceCount).isEqualTo(0);
+
+      // Duplicate writer references the winning entry, then fails deleting writePath.
+      failDelete.set(true);
+      failDecrement.set(true);
+      releaseDuplicateWriter.countDown();
+
+      ExecutionException thrown =
+          assertThrows(ExecutionException.class, () -> duplicatePut.get(5, SECONDS));
+      assertThat(thrown.getCause()).isInstanceOf(IOException.class);
+      assertThat(thrown.getCause()).hasMessageThat().contains("simulated writePath delete failure");
+      assertThat(thrown.getCause().getSuppressed()).hasLength(1);
+      assertThat(thrown.getCause().getSuppressed()[0])
+          .hasMessageThat()
+          .contains("simulated decrementReference failure");
+
+      // Winning entry's reference count was decremented back to 0 and no reservation leaked.
+      assertThat(entry.referenceCount).isEqualTo(0);
+      assertThat(failureCache.size()).isEqualTo(estimateSizeOnDisk(targetContent.size()));
+    } finally {
+      releaseDuplicateWriter.countDown();
+    }
+  }
+
   static class ConcurrentWriteStreamObserver {
     Write write;
     FeedbackOutputStream out;
