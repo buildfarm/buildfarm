@@ -2816,7 +2816,16 @@ public abstract class CASFileCache implements ContentAddressableStorage {
           }
         } finally {
           try {
-            Files.deleteIfExists(writePath);
+            deleteWritePath(writePath);
+          } catch (IOException | RuntimeException e) {
+            if (referenced) {
+              try {
+                decrementReference(key);
+              } catch (IOException | RuntimeException suppressed) {
+                e.addSuppressed(suppressed);
+              }
+            }
+            throw e;
           } finally {
             if (!inserted) {
               dischargeAndNotify(writeKey, blobSizeInBytes);
@@ -2838,6 +2847,11 @@ public abstract class CASFileCache implements ContentAddressableStorage {
         }
       }
     };
+  }
+
+  @VisibleForTesting
+  protected void deleteWritePath(Path writePath) throws IOException {
+    Files.deleteIfExists(writePath);
   }
 
   @VisibleForTesting

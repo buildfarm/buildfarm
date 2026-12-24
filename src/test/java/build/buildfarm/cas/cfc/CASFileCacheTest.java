@@ -2171,6 +2171,101 @@ class CASFileCacheTest {
     }
   }
 
+  @Test
+  public void commitDecrementsReferenceWhenDeleteWritePathFails() throws Exception {
+    ByteString targetContent = ByteString.copyFromUtf8("delete writePath failure blob");
+    Digest targetDigest = DIGEST_UTIL.compute(targetContent);
+    String targetKey = CASFileCache.getKey(targetDigest, /* isExecutable= */ false);
+
+    CountDownLatch duplicateWriterStarted = new CountDownLatch(1);
+    CountDownLatch releaseDuplicateWriter = new CountDownLatch(1);
+    AtomicBoolean pauseNextFetch = new AtomicBoolean(true);
+    AtomicBoolean failDelete = new AtomicBoolean(false);
+    AtomicBoolean failDecrement = new AtomicBoolean(false);
+    ConcurrentMap<String, Entry> localStorage = Maps.newConcurrentMap();
+
+    CASFileCache failureCache =
+        new DirectoryEntryCFC(
+            root.resolve("commit-delete-failure"),
+            /* maxSizeInBytes= */ 24576,
+            /* maxEntrySizeInBytes= */ 24576,
+            /* hexBucketLevels= */ 1,
+            expireService,
+            /* accessRecorder= */ directExecutor(),
+            localStorage,
+            /* zstdBufferPool= */ null,
+            /* onPut= */ digest -> {},
+            /* onExpire= */ digests -> {},
+            /* delegate= */ null,
+            /* delegateSkipLoad= */ false,
+            (compressor, digest, offset) -> {
+              checkArgument(compressor == Compressor.Value.IDENTITY);
+              if (pauseNextFetch.compareAndSet(true, false)) {
+                duplicateWriterStarted.countDown();
+                try {
+                  assertThat(releaseDuplicateWriter.await(5, SECONDS)).isTrue();
+                } catch (InterruptedException e) {
+                  Thread.currentThread().interrupt();
+                  throw new IOException(e);
+                }
+              }
+              return targetContent.substring((int) offset).newInput();
+            }) {
+          @Override
+          protected void deleteWritePath(Path writePath) throws IOException {
+            if (failDelete.get()) {
+              super.deleteWritePath(writePath);
+              throw new IOException("simulated writePath delete failure");
+            }
+            super.deleteWritePath(writePath);
+          }
+
+          @Override
+          public synchronized void decrementReference(String inputFile) throws IOException {
+            if (failDecrement.compareAndSet(true, false)) {
+              super.decrementReference(inputFile);
+              throw new IOException("simulated decrementReference failure");
+            }
+            super.decrementReference(inputFile);
+          }
+        };
+    failureCache.initializeRootDirectory();
+    failureCache.setBlockSizeForTesting(TEST_BLOCK_SIZE);
+
+    Future<CASFileCache.PathResult> duplicatePut =
+        putService.submit(() -> failureCache.put(targetDigest, /* isExecutable= */ false));
+    try {
+      assertThat(duplicateWriterStarted.await(5, SECONDS)).isTrue();
+
+      // Winning writer populates targetKey and releases its reference.
+      failureCache.put(targetDigest, /* isExecutable= */ false);
+      failureCache.decrementReference(targetKey);
+      Entry entry = localStorage.get(targetKey);
+      assertThat(entry).isNotNull();
+      assertThat(entry.referenceCount).isEqualTo(0);
+
+      // Duplicate writer references the winning entry, then fails deleting writePath.
+      failDelete.set(true);
+      failDecrement.set(true);
+      releaseDuplicateWriter.countDown();
+
+      ExecutionException thrown =
+          assertThrows(ExecutionException.class, () -> duplicatePut.get(5, SECONDS));
+      assertThat(thrown.getCause()).isInstanceOf(IOException.class);
+      assertThat(thrown.getCause()).hasMessageThat().contains("simulated writePath delete failure");
+      assertThat(thrown.getCause().getSuppressed()).hasLength(1);
+      assertThat(thrown.getCause().getSuppressed()[0])
+          .hasMessageThat()
+          .contains("simulated decrementReference failure");
+
+      // Winning entry's reference count was decremented back to 0 and no reservation leaked.
+      assertThat(entry.referenceCount).isEqualTo(0);
+      assertThat(failureCache.size()).isEqualTo(estimateSizeOnDisk(targetContent.size()));
+    } finally {
+      releaseDuplicateWriter.countDown();
+    }
+  }
+
   static class ConcurrentWriteStreamObserver {
     Write write;
     FeedbackOutputStream out;
