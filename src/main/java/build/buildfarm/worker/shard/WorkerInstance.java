@@ -56,8 +56,11 @@ import lombok.extern.java.Log;
 
 @Log
 public class WorkerInstance extends NodeInstance {
-  private static final Counter IO_METRIC =
-      Counter.build().name("io_bytes_read").help("Read I/O (bytes)").register();
+  // Standalone CAS requests are served by ServerInstance, which owns this metric in that mode.
+  private static final class ShardReadMetrics {
+    private static final Counter IO_BYTES_READ =
+        Counter.build().name("io_bytes_read").help("Read I/O (bytes)").register();
+  }
 
   private final Backplane backplane;
 
@@ -98,7 +101,7 @@ public class WorkerInstance extends NodeInstance {
           @Override
           public void onNext(ByteString data) {
             blobObserver.onNext(data);
-            IO_METRIC.inc(data.size());
+            ShardReadMetrics.IO_BYTES_READ.inc(data.size());
           }
 
           void removeBlobLocation() {

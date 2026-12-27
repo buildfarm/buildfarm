@@ -66,6 +66,7 @@ import build.bazel.remote.execution.v2.Directory;
 import build.bazel.remote.execution.v2.DirectoryNode;
 import build.bazel.remote.execution.v2.ExecuteOperationMetadata;
 import build.bazel.remote.execution.v2.ExecuteResponse;
+import build.bazel.remote.execution.v2.ExecutionCapabilities;
 import build.bazel.remote.execution.v2.ExecutionPolicy;
 import build.bazel.remote.execution.v2.ExecutionStage;
 import build.bazel.remote.execution.v2.FastCdc2020Params;
@@ -79,6 +80,7 @@ import build.bazel.remote.execution.v2.ToolDetails;
 import build.buildfarm.ac.ActionCache;
 import build.buildfarm.ac.ActionCache.NullActionCache;
 import build.buildfarm.backplane.Backplane;
+import build.buildfarm.cas.ContentAddressableStorage;
 import build.buildfarm.common.BuildfarmExecutors;
 import build.buildfarm.common.CasIndexResults;
 import build.buildfarm.common.DigestUtil;
@@ -142,6 +144,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
+import com.google.common.io.ByteStreams;
 import com.google.common.util.concurrent.FutureCallback;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
@@ -176,6 +179,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.URI;
+import java.nio.file.NoSuchFileException;
 import java.time.Instant;
 import java.util.AbstractMap;
 import java.util.ArrayDeque;
@@ -346,6 +350,33 @@ public class ServerInstance extends NodeInstance {
         /* actionCacheFetchService= */ BuildfarmExecutors.getActionCacheFetchServicePool());
   }
 
+  public static ServerInstance forLocalWorker(
+      String name,
+      Backplane backplane,
+      ContentAddressableStorage storage,
+      ActionCache actionCache,
+      Runnable onStop) {
+    return new ServerInstance(
+        name,
+        backplane,
+        actionCache,
+        /* runDispatchedMonitor= */ false,
+        /* dispatchedMonitorIntervalSeconds= */ 0,
+        /* runOperationQueuer= */ true,
+        configs.getMaxEntrySizeBytes(),
+        configs.getServer().getMaxCpu(),
+        configs.getServer().getMaxRequeueAttempts(),
+        Durations.fromSeconds(configs.getMaximumActionTimeout()),
+        configs.getServer().isUseDenyList(),
+        /* mergeExecutions= */ false,
+        onStop,
+        /* workerStubs= */ null,
+        new Random(),
+        BuildfarmExecutors.getActionCacheFetchServicePool(),
+        /* ensureOutputsPresent= */ true,
+        storage);
+  }
+
   private static ActionCache createActionCaches(
       List<AC> acs,
       Backplane backplane,
@@ -462,9 +493,49 @@ public class ServerInstance extends NodeInstance {
       Random rand,
       ListeningExecutorService actionCacheFetchService,
       boolean ensureOutputsPresent) {
+    this(
+        name,
+        backplane,
+        actionCache,
+        runDispatchedMonitor,
+        dispatchedMonitorIntervalSeconds,
+        runOperationQueuer,
+        maxEntrySizeBytes,
+        maxCpu,
+        maxRequeueAttempts,
+        maxActionTimeout,
+        useDenyList,
+        mergeExecutions,
+        onStop,
+        workerStubs,
+        rand,
+        actionCacheFetchService,
+        ensureOutputsPresent,
+        /* localStorage= */ null);
+  }
+
+  private ServerInstance(
+      String name,
+      Backplane backplane,
+      ActionCache actionCache,
+      boolean runDispatchedMonitor,
+      int dispatchedMonitorIntervalSeconds,
+      boolean runOperationQueuer,
+      long maxEntrySizeBytes,
+      int maxCpu,
+      int maxRequeueAttempts,
+      Duration maxActionTimeout,
+      boolean useDenyList,
+      boolean mergeExecutions,
+      Runnable onStop,
+      LoadingCache<String, StubInstance> workerStubs,
+      Random rand,
+      ListeningExecutorService actionCacheFetchService,
+      boolean ensureOutputsPresent,
+      @Nullable ContentAddressableStorage localStorage) {
     super(
         name,
-        /* contentAddressableStorage= */ null,
+        localStorage,
         /* actionCache= */ actionCache,
         /* outstandingOperations= */ null,
         /* completedOperations= */ null,
@@ -602,8 +673,10 @@ public class ServerInstance extends NodeInstance {
     initializeCaches();
 
     remoteInputStreamFactory =
-        new RemoteInputStreamFactory(
-            backplane, rand, workerStubs, this::removeMalfunctioningWorker);
+        localStorage != null
+            ? null
+            : new RemoteInputStreamFactory(
+                backplane, rand, workerStubs, this::removeMalfunctioningWorker);
 
     if (runDispatchedMonitor) {
       dispatchedMonitor =
@@ -816,15 +889,18 @@ public class ServerInstance extends NodeInstance {
   @Override
   public void start(String publicName) throws IOException {
     stopped = false;
-    try {
-      backplane.start(publicName, workerStubs::invalidate);
-    } catch (RuntimeException e) {
+    // An embedded scheduler uses the worker's already-started backplane.
+    if (contentAddressableStorage == null) {
       try {
-        stop();
-      } catch (InterruptedException intEx) {
-        e.addSuppressed(intEx);
+        backplane.start(publicName, workerStubs::invalidate);
+      } catch (RuntimeException e) {
+        try {
+          stop();
+        } catch (InterruptedException intEx) {
+          e.addSuppressed(intEx);
+        }
+        throw e;
       }
-      throw e;
     }
     if (dispatchedMonitor != null) {
       dispatchedMonitor.start();
@@ -858,7 +934,10 @@ public class ServerInstance extends NodeInstance {
     operationTransformService.shutdown();
     actionCacheFetchService.shutdown();
     onStop.run();
-    backplane.stop();
+    // The embedded scheduler and worker share the backplane; the worker owns its lifetime.
+    if (contentAddressableStorage == null) {
+      backplane.stop();
+    }
     if (!contextDeadlineScheduler.awaitTermination(10, SECONDS)) {
       log.log(Level.SEVERE, "Could not shut down context deadline scheduler");
     }
@@ -882,7 +961,9 @@ public class ServerInstance extends NodeInstance {
       }
     }
     actionCacheFetchService.shutdownNow();
-    workerStubs.invalidateAll();
+    if (workerStubs != null) {
+      workerStubs.invalidateAll();
+    }
     log.log(Level.FINER, format("Instance %s has been stopped", getName()));
     stopping = false;
     stopped = true;
@@ -892,6 +973,9 @@ public class ServerInstance extends NodeInstance {
   public boolean containsBlob(
       build.buildfarm.v1test.Digest digest, Digest.Builder result, RequestMetadata requestMetadata)
       throws InterruptedException {
+    if (contentAddressableStorage != null) {
+      return digest.getSize() == 0 || super.containsBlob(digest, result, requestMetadata);
+    }
     Iterable<Digest> missingOrPopulated;
     try {
       missingOrPopulated =
@@ -949,6 +1033,9 @@ public class ServerInstance extends NodeInstance {
       return immediateFuture(ImmutableList.of());
     }
 
+    if (contentAddressableStorage != null) {
+      return super.findMissingBlobs(nonEmptyDigests, digestFunction, requestMetadata);
+    }
     if (configs.getServer().isFindMissingBlobsViaBackplane()) {
       return findMissingBlobsViaBackplane(nonEmptyDigests, digestFunction, requestMetadata);
     }
@@ -1355,6 +1442,29 @@ public class ServerInstance extends NodeInstance {
   }
 
   @Override
+  protected ListenableFuture<ByteString> getBlobFuture(
+      Compressor.Value compressor,
+      build.buildfarm.v1test.Digest digest,
+      long count,
+      RequestMetadata requestMetadata) {
+    if (contentAddressableStorage == null) {
+      return super.getBlobFuture(compressor, digest, count, requestMetadata);
+    }
+    if (digest.getSize() == 0) {
+      return immediateFuture(ByteString.EMPTY);
+    }
+    // Server-side reads have no gRPC transport to drive the CAS stream's on-ready callback.
+    try (InputStream input = contentAddressableStorage.newInput(compressor, digest, 0)) {
+      return immediateFuture(
+          ByteString.readFrom(count > 0 ? ByteStreams.limit(input, count) : input));
+    } catch (NoSuchFileException e) {
+      return immediateFailedFuture(Status.NOT_FOUND.withCause(e).asException());
+    } catch (IOException e) {
+      return immediateFailedFuture(e);
+    }
+  }
+
+  @Override
   public ListenableFuture<List<Response>> getAllBlobsFuture(
       Iterable<Digest> digests, DigestFunction.Value digestFunction) {
     Executor contextExecutor = Context.current().fixedContextExecutor(directExecutor());
@@ -1379,11 +1489,19 @@ public class ServerInstance extends NodeInstance {
                         },
                         contextExecutor),
                     Exception.class,
-                    e ->
-                        Response.newBuilder()
-                            .setDigest(digest)
-                            .setStatus(StatusProto.fromThrowable(e))
-                            .build(),
+                    e -> {
+                      com.google.rpc.Status status =
+                          e instanceof NoSuchFileException
+                              ? NOT_FOUND
+                              : StatusProto.fromThrowable(e);
+                      if (status == null) {
+                        status =
+                            com.google.rpc.Status.newBuilder()
+                                .setCode(Status.fromThrowable(e).getCode().value())
+                                .build();
+                      }
+                      return Response.newBuilder().setDigest(digest).setStatus(status).build();
+                    },
                     contextExecutor)));
   }
 
@@ -1395,6 +1513,34 @@ public class ServerInstance extends NodeInstance {
       long count,
       ServerCallStreamObserver<ByteString> blobObserver,
       RequestMetadata requestMetadata) {
+    if (contentAddressableStorage != null) {
+      super.getBlob(
+          compressor,
+          blobDigest,
+          offset,
+          count,
+          new UniformDelegateServerCallStreamObserver<ByteString>(blobObserver) {
+            @Override
+            public void onNext(ByteString content) {
+              blobObserver.onNext(content);
+            }
+
+            @Override
+            public void onError(Throwable failure) {
+              blobObserver.onError(
+                  failure instanceof NoSuchFileException
+                      ? Status.NOT_FOUND.withCause(failure).asException()
+                      : failure);
+            }
+
+            @Override
+            public void onCompleted() {
+              blobObserver.onCompleted();
+            }
+          },
+          requestMetadata);
+      return;
+    }
     List<String> workersList;
     Set<String> workerSet;
     Set<String> locationSet;
@@ -1580,13 +1726,17 @@ public class ServerInstance extends NodeInstance {
       TimeUnit deadlineAfterUnits,
       RequestMetadata requestMetadata)
       throws IOException {
+    if (contentAddressableStorage != null) {
+      return super.newBlobInput(
+          compressor, digest, offset, deadlineAfter, deadlineAfterUnits, requestMetadata);
+    }
     return remoteInputStreamFactory.newInput(
         compressor, digest, offset, deadlineAfter, deadlineAfterUnits, requestMetadata);
   }
 
   @Override
   public boolean isReadOnly() {
-    return false;
+    return contentAddressableStorage != null && super.isReadOnly();
   }
 
   @Override
@@ -1605,6 +1755,9 @@ public class ServerInstance extends NodeInstance {
     }
     if (maxEntrySizeBytes > 0 && digest.getSize() > maxEntrySizeBytes) {
       throw new EntryLimitException(digest.getSize(), maxEntrySizeBytes);
+    }
+    if (contentAddressableStorage != null) {
+      return super.getBlobWrite(compressor, digest, uuid, requestMetadata);
     }
     // FIXME small blob write to proto cache
     return writes.get(compressor, digest, uuid, requestMetadata);
@@ -3056,6 +3209,10 @@ public class ServerInstance extends NodeInstance {
   }
 
   ListenableFuture<Void> watchExecution(Operation execution, ActionResultWatcher watcher) {
+    // The local backplane registers the watcher and delivers its current snapshot atomically.
+    if (contentAddressableStorage != null && !execution.getDone()) {
+      return backplane.watchExecution(execution.getName(), watcher);
+    }
     try {
       watcher.observe(execution);
     } catch (Exception e) {
@@ -3479,6 +3636,14 @@ public class ServerInstance extends NodeInstance {
   }
 
   @Override
+  protected ExecutionCapabilities getExecutionCapabilities() {
+    ExecutionCapabilities capabilities = super.getExecutionCapabilities();
+    return contentAddressableStorage == null
+        ? capabilities
+        : capabilities.toBuilder().clearExecutionPriorityCapabilities().build();
+  }
+
+  @Override
   public ListenableFuture<WorkerProfileMessage> getWorkerProfile(String name) {
     return workerStub(name).getWorkerProfile(name);
   }
@@ -3709,6 +3874,10 @@ public class ServerInstance extends NodeInstance {
       ChunkingFunction.Value chunkingFunction,
       StreamObserver<Digest> digestObserver,
       RequestMetadata requestMetadata) {
+    if (contentAddressableStorage != null) {
+      super.splitBlob(blobDigest, chunkingFunction, digestObserver, requestMetadata);
+      return;
+    }
     // try to land this request on a shard with the digest
     Context ctx = Context.current();
     addCallback(

@@ -70,6 +70,7 @@ import build.bazel.remote.execution.v2.ResultsCachePolicy;
 import build.bazel.remote.execution.v2.ToolDetails;
 import build.buildfarm.ac.ActionCache;
 import build.buildfarm.backplane.Backplane;
+import build.buildfarm.cas.ContentAddressableStorage;
 import build.buildfarm.common.DigestUtil;
 import build.buildfarm.common.DigestUtil.ActionKey;
 import build.buildfarm.common.DigestUtil.HashFunction;
@@ -111,6 +112,7 @@ import io.grpc.StatusRuntimeException;
 import io.grpc.protobuf.StatusProto;
 import io.grpc.stub.ServerCallStreamObserver;
 import io.grpc.stub.StreamObserver;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -188,6 +190,28 @@ public class ServerInstanceTest {
   @After
   public void tearDown() throws InterruptedException {
     instance.stop();
+  }
+
+  @Test
+  public void localSchedulerReadsBlobsWithoutTransportCallbacks() throws Exception {
+    ContentAddressableStorage storage = mock(ContentAddressableStorage.class);
+    ByteString content = ByteString.copyFromUtf8("local CAS data");
+    build.buildfarm.v1test.Digest digest = DIGEST_UTIL.compute(content);
+    when(storage.newInput(Compressor.Value.IDENTITY, digest, 0))
+        .thenReturn(new ByteArrayInputStream(content.toByteArray()));
+    ServerInstance local =
+        ServerInstance.forLocalWorker(
+            "local", mockBackplane, storage, new ActionCache.NullActionCache(), () -> {});
+
+    assertThat(
+            local
+                .getBlobFuture(
+                    Compressor.Value.IDENTITY,
+                    digest,
+                    digest.getSize(),
+                    RequestMetadata.getDefaultInstance())
+                .get(1, SECONDS))
+        .isEqualTo(content);
   }
 
   private Action createAction() throws Exception {
