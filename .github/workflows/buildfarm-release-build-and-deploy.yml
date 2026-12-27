@@ -34,3 +34,28 @@ jobs:
     - name: Build Worker Image
       id: buildAndPushWorkerImage
       run: bazel run //container:public_push_buildfarm-worker -- --tag ${{ github.event.release.tag_name }}
+
+  standalone-worker:
+    if: github.repository == 'buildfarm/buildfarm'
+    name: Publish Standalone Worker (Linux x86-64)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+    - name: Checkout
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+
+    - uses: bazel-contrib/setup-bazel@f34d6a05eae3c24acab7fa54587492daeaeffdab   # 0.19.2
+      with:
+        bazelisk-cache: true
+
+    - name: Build Standalone Worker
+      run: bazel build //src:buildfarm-worker
+
+    - name: Upload Worker Executable
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RELEASE_TAG: ${{ github.event.release.tag_name }}
+      run: |
+        cp bazel-bin/src/buildfarm-worker buildfarm-worker-linux-x86_64
+        gh release upload "$RELEASE_TAG" buildfarm-worker-linux-x86_64 --clobber
