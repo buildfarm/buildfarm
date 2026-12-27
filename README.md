@@ -23,6 +23,19 @@ Follow the [Quick Start guide][quick-start] to run a local Redis-backed Buildfar
 
 For deployment design and operations, see the [configuration reference][configuration], [architecture guides][architecture], [worker execution environment guide][worker-environment], and [observability documentation][observability].
 
+### Standalone worker
+
+For a single-machine remote execution endpoint, build and start the worker with the filesystem backplane:
+
+```sh
+bazel build //src:buildfarm-worker
+bazel-bin/src/buildfarm-worker examples/worker.standalone.yml
+```
+
+The executable includes its Java runtime and can be copied out of `bazel-bin` without its runfiles. Point Bazel at it with `--remote_executor=grpc://localhost:8981`. The worker serves execution, the action cache, and the CAS on that endpoint without a separate Buildfarm server or Redis. Actions still need their toolchain available in the execution environment. The example runs actions as the worker user; use it with trusted clients.
+
+Keep the configured worker root across restarts. Action results are stored under `backplane` and blobs under `cache` by default. Queued and in-flight operations are process-local; clients can resubmit them after restart.
+
 ## Remote APIs compatibility
 
 Buildfarm is built against Remote APIs commit [`6def1c5d27a527c400875c24ae8b1a160145d7e1`][remote-apis-pin]. The table below covers optional services, RPCs, and negotiated capabilities in that API family, plus the newer upstream replacements for deprecated chunking RPCs. It describes the full Buildfarm server; a deployment can intentionally disable execution, CAS participation, Action Cache writes, or absolute symlink targets through configuration.

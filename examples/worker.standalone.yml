@@ -1,0 +1,11 @@
+backplane:
+  type: FILESYSTEM
+worker:
+  root: /tmp/buildfarm-standalone
+  publicName: localhost:8981
+  port: 8981
+  dequeueMatchSettings:
+    allowUnmatched: true
+  sandboxSettings:
+    alwaysUseCgroups: false
+prometheusPort: -1
