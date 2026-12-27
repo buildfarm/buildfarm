@@ -2,148 +2,77 @@
 layout: default
 title: Quick Start
 nav_order: 3
+has_children: true
 ---
 
 # Quick Start
 
-Here we describe how to use bazel remote caching or remote execution with buildfarm. We will create a single client workspace that can be used for both.
+Run a Bazel build through Buildfarm on one Linux x86-64 machine. You’ll need Bazel and a C++ compiler. The standalone worker includes Java and its configuration.
 
-## Setup
+## 1. Download the worker
 
-You can run this quick start on a single computer running any flavor of linux that bazel supports. A C++ compiler is used here to demonstrate action execution. This computer is the localhost for the rest of the description.
+Download `buildfarm-worker-linux-x86_64` from the [Buildfarm releases page](https://github.com/buildfarm/buildfarm/releases).
 
-### Backplane
+## 2. Run the worker
 
-Buildfarm requires a backplane to store information that is shared between cluster members. A [redis](https://redis.io) server can be used to meet this requirement.
+```sh
+chmod +x buildfarm-worker-linux-x86_64
+./buildfarm-worker-linux-x86_64
+```
 
-Download/Install a redis-server instance and run it on your localhost. The default redis port of 6379 will be used by the default buildfarm configs.
+Leave it running in this terminal. It listens at `localhost:8981`.
 
-## Workspace
+## 3. Run a build against the worker
 
-Let's start with a bazel workspace with a single file to compile into an executable:
+In a second terminal, create an empty directory with these three files:
 
-Create a new directory for our workspace and add the following files:
+`MODULE.bazel`:
 
-`main.cc`:
+```python
+module(name = "hello_buildfarm")
+bazel_dep(name = "rules_cc", version = "0.2.18")
+```
 
-```c
+`BUILD.bazel`:
+
+```python
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+
+cc_binary(name = "hello", srcs = ["hello.cc"])
+```
+
+`hello.cc`:
+
+```cpp
 #include <iostream>
 
-int main( int argc, char *argv[] )
-{
-  std::cout << "Hello, World!" << std::endl;
+int main() {
+  std::cout << "Hello, Buildfarm!\n";
 }
 ```
 
-`BUILD`:
+Run this from that directory:
 
-```python
-cc_binary(
-    name = "main",
-    srcs = ["main.cc"],
-)
+```sh
+bazel build --remote_executor=grpc://localhost:8981 :hello
 ```
 
-And an empty WORKSPACE file.
+On a fresh cache, Bazel reports two `remote` actions: compiling `hello.cc` and linking `hello`. The executable lands at `bazel-bin/hello`.
 
-As a test, verify that `bazel run :main` builds your main program and runs it, and prints `Hello, World!`. This will ensure that you have properly installed `bazel` and a C++ compiler, and have a working target before moving on to remote caching or remote execution.
+## What ran where?
 
-Download and extract the buildfarm repository. Each command sequence below will have the intended working directory indicated, between the client (workspace running bazel), and buildfarm.
+![Bazel schedules a compile action and then a link action. The standalone worker checks the action cache, runs each missing action using CAS inputs, and stores the result and output blobs. Bazel downloads the finished executable.]({% link assets/images/standalone-build.svg %})
 
-This tutorial assumes that you have a bazel binary in your path and you are in the root of your buildfarm clone/release, and has been tested to work with bash on linux.
+Bazel analyzes the target locally and sends the worker individual **actions**: commands with declared inputs and outputs. The linker action consumes the compiler’s object file, which is already in the worker’s **content-addressable storage (CAS)**. The **Action Cache** records which output digests each action produced; CAS stores the bytes. Bazel downloads the finished executable into its output tree.
 
-## Remote Caching
+## Prove the cache survives a restart
 
-A Buildfarm cluster can be used strictly as an ActionCache (AC) and ContentAddressableStorage (CAS) to improve build performance. This is an example of running a bazel client that will retrieve results if available, otherwise store them on a cache miss after executing locally.
+1. Stop the worker with Ctrl-C, then run `./buildfarm-worker-linux-x86_64` again. Leave `~/.local/state/buildfarm` in place; it holds the Action Cache and CAS.
+2. In the Bazel workspace, clear Bazel’s local outputs and repeat the same build:
 
-Download the buildfarm repository and change into its directory, then:
+   ```sh
+   bazel clean
+   bazel build --remote_executor=grpc://localhost:8981 :hello
+   ```
 
- * run `bazel run src/main/java/build/buildfarm:buildfarm-server $PWD/examples/config.minimal.yml`
-
-This will wait while the server runs, indicating that it is ready for requests.
-
-A server alone does not itself store the content of action results. It acts as an endpoint for any number of workers that present storage, so we must also start a single worker.
-
-From another prompt (i.e. a separate terminal) in the buildfarm repository directory:
-
- * run `bazel run src/main/java/build/buildfarm:buildfarm-shard-worker -- --prometheus_port=9091 $PWD/examples/config.minimal.yml`
-
-The `--` option is bazel convention to treat all subsequent arguments as parameters to the running app, like our `--prometheus_port`, instead of interpreting them with `run`
-The `--prometheus_port=9091` option allows this worker to run alongside our server, who will have started and logged that it has started a service on port `9090`. You can also turn this option off (with `--` separator), with `--prometheus_option=0` for either server or worker.
-This will also wait while the worker runs, indicating it will be available to store cache content.
-
-From another prompt in your newly created workspace directory from above:
-
- * run `bazel clean`
- * run `bazel run --remote_cache=grpc://localhost:8980 :main`
-
-Why do we clean here? Since we're verifying re-execution and caching, this ensures that we will execute any actions in the `run` step and interact with the remote cache. We should be attempting to retrieve cached results, and then when we miss - since we just started this memory resident server - bazel will upload the results of the execution for later use. There will be no change in the output of this bazel run if everything worked, since bazel does not provide output each time it uploads results.
-
-To prove that we have placed something in the action cache, we need to do the following:
-
- * run `bazel clean`
- * run `bazel run --remote_cache=grpc://localhost:8980 :main`
-
-This should now print statistics on the `processes` line that indicate that you've retrieved results from the cache for your actions:
-
-```
-INFO: 2 processes: 2 remote cache hit.
-```
-
-## Remote Execution (and caching)
-
-Now we will use buildfarm for remote execution with a minimal configuration with a worker on the localhost that can execute a single process at a time, via a bazel invocation on our workspace.
-
-First, to clean out the results from the previous cached actions, flush your local redis database:
-
- * run `redis-cli flushdb`
-
-Next, we should restart the buildfarm server, and delete the worker's cas storage to ensure that we get remote execution (this can also be forced from the client by using `--noremote_accept_cached`). From the buildfarm server prompt and directory:
-
- * interrupt the running `buildfarm-server` (i.e. Ctrl-C)
- * run `bazel run src/main/java/build/buildfarm:buildfarm-server $PWD/examples/config.minimal.yml`
-
-You can leave the worker running from the Remote Caching step, it will not require a restart
-
-From another prompt, in your client workspace:
-
- * run `bazel run --remote_executor=grpc://localhost:8980 :main`
-
-Your build should now print out the following on its `processes` summary line:
-
-```
-INFO: 2 processes: 2 remote.
-```
-
-That `2 remote` indicates that your compile and link ran remotely. Congratulations, you just build something through remote execution!
-
-## Container Quick Start
-
-To bring up a minimal buildfarm cluster, you can run:
-
-```shell
-$ ./examples/bf-run start
-```
-
-This will start all of the necessary containers at the latest version.
-Once the containers are up, you can build with `bazel run --remote_executor=grpc://localhost:8980 :main`.
-
-To stop the containers, run:
-
-```shell
-$ ./examples/bf-run stop
-```
-
-## Next Steps
-
-We've started our worker on the same host as our server, and also the same host on which we built with bazel, but these services can be spread across many machines, per 'remote'. A large number of workers, with a relatively small number of servers (10:1 and 100:1 ratios have been used in practice), consolidating large disks and beefy multicore cpus/gpus on workers, with specialization of what work they perform for bazel builds (or other client work), and specializing servers to have hefty network connections to funnel content traffic. A buildfarm deployment can service hundreds or thousands of developers or CI processes, enabling them to benefit from each others' shared context in the AC/CAS, and the pooled execution of a fleet of worker hosts eager to consume operations and deliver results.
-
-## Buildfarm Manager
-
-You can now easily launch a new Buildfarm cluster locally or in AWS using an open sourced [Buildfarm Manager](https://github.com/80degreeswest/bfmgr).
-
-```shell
-$ wget https://github.com/80degreeswest/bfmgr/releases/download/1.0.7/bfmgr-1.0.7.jar
-$ java -jar bfmgr-1.0.7.jar
-$ open http://localhost
-```
+The summary should now show two `remote cache hit` results. Bazel had no local outputs to reuse, so it obtained the cached results and their outputs from the restarted worker without rerunning the compile or link commands.

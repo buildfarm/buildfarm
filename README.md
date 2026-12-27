@@ -19,7 +19,7 @@ Buildfarm combines a distributed content-addressable store (CAS), action cache, 
 
 ## Get started
 
-Follow the [Quick Start guide][quick-start] to run a local Redis-backed Buildfarm server and worker, configure Bazel for remote caching or execution, and verify the result. It is the maintained source for local setup instructions.
+Follow the [Quick Start guide][quick-start] to run a standalone worker, configure Bazel for remote caching or execution, and verify cache hits after a restart. To run the server and worker as separate processes, use the [single-machine Redis guide][single-machine-redis].
 
 For deployment design and operations, see the [configuration reference][configuration], [architecture guides][architecture], [worker execution environment guide][worker-environment], and [observability documentation][observability].
 
@@ -29,12 +29,12 @@ For a single-machine remote execution endpoint, build and start the worker with 
 
 ```sh
 bazel build //src:buildfarm-worker
-bazel-bin/src/buildfarm-worker examples/worker.standalone.yml
+bazel-bin/src/buildfarm-worker
 ```
 
-The executable includes its Java runtime and can be copied out of `bazel-bin` without its runfiles. Point Bazel at it with `--remote_executor=grpc://localhost:8981`. The worker serves execution, the action cache, and the CAS on that endpoint without a separate Buildfarm server or Redis. Actions still need their toolchain available in the execution environment. The example runs actions as the worker user; use it with trusted clients.
+The executable includes its Java runtime and default config and can be copied out of `bazel-bin` without its runfiles. Point Bazel at it with `--remote_executor=grpc://localhost:8981`. Actions still need their toolchain available in the execution environment. See the [configuration reference][configuration] to customize the worker.
 
-Keep the configured worker root across restarts. Action results are stored under `backplane` and blobs under `cache` by default. Queued and in-flight operations are process-local; clients can resubmit them after restart.
+The default state directory is `~/.local/state/buildfarm`; use `--root` to change it. Keep that directory across restarts to retain cached action results and blobs.
 
 ## Remote APIs compatibility
 
@@ -99,6 +99,7 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
 [issues]: https://github.com/buildfarm/buildfarm/issues
 [observability]: https://buildfarm.github.io/buildfarm/docs/execution/observability/
 [quick-start]: https://buildfarm.github.io/buildfarm/docs/quick_start/
+[single-machine-redis]: https://buildfarm.github.io/buildfarm/docs/single_machine_redis/
 [remote-apis]: https://github.com/bazelbuild/remote-apis
 [remote-apis-pin]: https://github.com/bazelbuild/remote-apis/tree/6def1c5d27a527c400875c24ae8b1a160145d7e1
 [rules-jvm-external]: https://github.com/bazel-contrib/rules_jvm_external

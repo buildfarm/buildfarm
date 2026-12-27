@@ -29,8 +29,11 @@ server: !include "server.yml"
 worker: !include "worker.yml"
 ```
 
-The configuration can be provided to the server and worker as a CLI argument or through the environment variable `CONFIG_PATH`
-For an example configuration containing all of the configuration values, see `examples/config.yml`.
+## Choosing a configuration file
+
+Pass the YAML file as a positional argument to the server or worker, or set `CONFIG_PATH` to its path. If both are supplied, `CONFIG_PATH` takes precedence. Supported command-line flags, such as the worker's `--root` and `--port`, override individual YAML settings.
+
+The packaged standalone worker uses its embedded configuration when neither path is supplied. It uses the filesystem backplane, listens on loopback at port `8981`, and stores state in `~/.local/state/buildfarm`. Use [`examples/worker.standalone.yml`](https://github.com/buildfarm/buildfarm/blob/main/examples/worker.standalone.yml) as a starting point for a custom standalone configuration. For the Redis-backed server and worker, see `examples/config.yml`.
 
 ## All Configurations
 
