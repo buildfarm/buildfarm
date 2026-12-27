@@ -91,6 +91,12 @@ Third-party JVM dependencies are managed with [`rules_jvm_external`][rules-jvm-e
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
 
+### Preview the documentation site
+
+From the repository root, run `bazel run //:docs-preview` with Docker running. This starts Jekyll in a container and serves the current checkout's `_site` directory at [http://localhost:4001/buildfarm/](http://localhost:4001/buildfarm/), using the same `/buildfarm` path as GitHub Pages. Jekyll rebuilds when you edit the docs; refresh the browser to see the changes.
+
+The preview listens on all interfaces. If you are browsing from another machine, replace `localhost` with the preview host's name or IP address. To choose another port, run `bazel run //:docs-preview -- 4002`. Press Ctrl-C in the terminal running the preview to stop it.
+
 [bazel-remote]: https://bazel.build/remote/caching
 [architecture]: https://buildfarm.github.io/buildfarm/docs/architecture/architecture/
 [capabilities]: https://github.com/bazelbuild/remote-apis/blob/main/build/bazel/remote/execution/v2/remote_execution.proto#L514
