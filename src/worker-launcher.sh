@@ -22,7 +22,8 @@ trap 'exit 143' INT TERM HUP
 tail -n +"$payload_line" "$0" | tar -xzf - -C "$install"
 
 # Forward termination to the JVM so the worker can run its shutdown hooks.
-"$install/jre/bin/java" -jar "$install/worker.jar" "$@" &
+"$install/jre/bin/java" "-Dbuildfarm.worker.defaultConfig=$install/worker.yml" \
+  -jar "$install/worker.jar" "$@" &
 worker=$!
 trap 'kill -TERM "$worker" 2>/dev/null || true' INT TERM HUP
 status=0

@@ -31,6 +31,5 @@ java_binary(
     visibility = ["//visibility:public"],
     runtime_deps = [
         "//src/main/java/build/buildfarm/worker/shard",
-        "@buildfarm_maven//:io_grpc_grpc_netty",
     ],
 )

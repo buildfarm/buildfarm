@@ -134,6 +134,7 @@ import io.grpc.ServerBuilder;
 import io.grpc.Status;
 import io.grpc.Status.Code;
 import io.grpc.health.v1.HealthCheckResponse.ServingStatus;
+import io.grpc.netty.NettyServerBuilder;
 import io.grpc.protobuf.services.HealthStatusManager;
 import io.grpc.protobuf.services.ProtoReflectionServiceV1;
 import io.grpc.services.AdminInterface;
@@ -152,6 +153,7 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.nio.file.FileSystem;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
@@ -887,7 +889,12 @@ public final class Worker extends LoggingMain {
   public void start() throws ConfigurationException, InterruptedException, IOException {
     released.set(false);
     String session = UUID.randomUUID().toString();
-    ServerBuilder<?> serverBuilder = ServerBuilder.forPort(configs.getWorker().getPort());
+    int port = configs.getWorker().getPort();
+    String bindAddress = configs.getWorker().getBindAddress();
+    ServerBuilder<?> serverBuilder =
+        Strings.isNullOrEmpty(bindAddress)
+            ? ServerBuilder.forPort(port)
+            : NettyServerBuilder.forAddress(new InetSocketAddress(bindAddress, port));
     String identifier = "buildfarm-worker-" + configs.getWorker().getPublicName() + "-" + session;
     root = configs.getWorker().getValidRoot();
     if (configs.getWorker().getPublicName().isEmpty()) {

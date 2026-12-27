@@ -3,6 +3,7 @@ backplane:
 worker:
   root: /tmp/buildfarm-standalone
   publicName: localhost:8981
+  bindAddress: localhost
   port: 8981
   dequeueMatchSettings:
     allowUnmatched: true
