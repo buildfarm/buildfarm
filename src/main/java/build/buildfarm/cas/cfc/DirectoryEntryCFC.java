@@ -103,6 +103,44 @@ public class DirectoryEntryCFC extends CASFileCache {
         externalInputStreamFactory);
   }
 
+  public DirectoryEntryCFC(
+      Path root,
+      long maxSizeInBytes,
+      long maxEntrySizeInBytes,
+      int hexBucketLevels,
+      ExecutorService expireService,
+      Executor accessRecorder,
+      ConcurrentMap<String, Entry> storage,
+      FixedBufferPool zstdBufferPool,
+      Consumer<Digest> onPut,
+      Consumer<Iterable<Digest>> onExpire,
+      @Nullable ContentAddressableStorage delegate,
+      boolean delegateSkipLoad,
+      InputStreamFactory externalInputStreamFactory,
+      long lowBytes,
+      long wakeBudgetNanos,
+      long idleHeartbeatNanos,
+      java.time.Clock clock) {
+    super(
+        root,
+        maxSizeInBytes,
+        maxEntrySizeInBytes,
+        hexBucketLevels,
+        expireService,
+        accessRecorder,
+        storage,
+        zstdBufferPool,
+        onPut,
+        onExpire,
+        delegate,
+        delegateSkipLoad,
+        externalInputStreamFactory,
+        lowBytes,
+        wakeBudgetNanos,
+        idleHeartbeatNanos,
+        clock);
+  }
+
   private void computeDirectory(Path path, ImmutableList.Builder<Path> invalidDirectories) {
     String key = path.getFileName().toString();
     try {
@@ -126,20 +164,29 @@ public class DirectoryEntryCFC extends CASFileCache {
               return FileVisitResult.CONTINUE;
             }
           });
-      Entry e = new Entry(key, blobSizeInBytes.get(), Deadline.after(10, HOURS));
-      // this is now a little gross
-      if (sizeInBytes + e.size > maxSizeInBytes || e.size > maxEntrySizeInBytes || e.size == 0) {
+      Entry e = Entry.orphan(key, blobSizeInBytes.get(), Deadline.after(10, HOURS));
+      // Block-align e.size the same way charge() does so the admission check tests the bytes
+      // actually reserved below (estimateSizeOnDisk), not the raw aggregate — otherwise a
+      // directory could be admitted whose charged cost slightly exceeds the cap.
+      long diskSize = estimateSizeOnDisk(e.size, blockSize, /* isHardlink= */ false);
+      if (evictor.currentTotalBytes() + diskSize > maxSizeInBytes
+          || e.size > maxEntrySizeInBytes
+          || e.size == 0) {
         synchronized (invalidDirectories) {
           invalidDirectories.add(path);
         }
       } else {
         storage.put(key, e);
-        synchronized (this) {
-          if (e.decrementReference(header)) {
-            unreferencedEntryCount++;
+        // Startup runs before the evictor thread starts, so the LRU is not yet under the
+        // evictor's single-writer contract. synchronized(header) serializes against other
+        // scan-thread linkages.
+        synchronized (header) {
+          if (!e.isLinked() && e.state() == Entry.State.LIVE && e.refCount() == 0) {
+            e.addBefore(header);
+            evictor.noteUnreferencedAtStartup();
           }
-          sizeInBytes += estimateSizeOnDisk(e.size, blockSize, /* isHardlink= */ false);
         }
+        evictor.addBytesAtStartup(diskSize);
       }
     } catch (Exception e) {
       log.log(Level.SEVERE, "error processing directory " + path.toString(), e);
@@ -427,7 +474,7 @@ public class DirectoryEntryCFC extends CASFileCache {
   }
 
   @Override
-  public synchronized void decrementReferences(
+  public void decrementReferences(
       Iterable<String> inputFiles,
       Iterable<build.bazel.remote.execution.v2.Digest> inputDirectories,
       DigestFunction.Value digestFunction)
@@ -436,25 +483,17 @@ public class DirectoryEntryCFC extends CASFileCache {
         Iterables.transform(
             inputDirectories,
             digest -> getDirectoryKey(DigestUtil.fromDigest(digest, digestFunction)));
-    // decrement references and notify if any dropped to 0
-    // insert after the last 0-reference count entry in list
-    inputFiles = Iterables.concat(inputFiles, directoryDigests);
-    if (decrementInputReferences(inputFiles) > 0) {
-      notify();
-    }
-    // this is very funky as is, it smells like something we should elevate to parent
-    // even funkier with the synchronized requirement
+    decrementInputReferences(Iterables.concat(inputFiles, directoryDigests));
   }
 
   @Override
-  protected synchronized List<ListenableFuture<Void>> unlinkAndExpireDirectories(
+  protected List<ListenableFuture<Void>> unlinkAndExpireDirectories(
       Entry entry, ExecutorService service) {
-    entry.unlink();
-    unreferencedEntryCount--;
-    if (entry.referenceCount != 0) {
+    // The evictor has already detached this entry from the LRU before calling. No
+    // directory-table state to drain (DirectoryEntryCFC uses inline trees).
+    if (entry.refCount() != 0) {
       log.log(Level.SEVERE, "removed referenced entry " + entry.key);
     }
-    // we have no expiration that can be triggered by an entry
     return ImmutableList.of(immediateFuture(null));
   }
 }

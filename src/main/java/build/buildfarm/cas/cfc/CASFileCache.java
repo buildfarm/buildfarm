@@ -18,7 +18,6 @@ import static build.buildfarm.cas.ContentAddressableStorage.POPULATE_SIZE_FOR_HA
 import static build.buildfarm.cas.ContentAddressableStorage.filterMissingDigests;
 import static build.buildfarm.common.DigestUtil.OMITTED_DIGEST_FUNCTIONS;
 import static build.buildfarm.common.io.EvenMoreFiles.setReadOnlyPerms;
-import static build.buildfarm.common.io.Utils.getOrIOException;
 import static build.buildfarm.common.io.Utils.listDir;
 import static build.buildfarm.common.io.Utils.stat;
 import static com.google.common.base.Preconditions.checkArgument;
@@ -28,7 +27,6 @@ import static com.google.common.io.ByteStreams.nullOutputStream;
 import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
 import static com.google.common.util.concurrent.Futures.immediateFuture;
 import static com.google.common.util.concurrent.Futures.transformAsync;
-import static com.google.common.util.concurrent.Futures.whenAllComplete;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static com.google.common.util.concurrent.MoreExecutors.listeningDecorator;
 import static com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
@@ -63,6 +61,7 @@ import build.buildfarm.common.InputStreamFactory;
 import build.buildfarm.common.Time;
 import build.buildfarm.common.Write;
 import build.buildfarm.common.Write.CompleteWrite;
+import build.buildfarm.common.WritesHelper;
 import build.buildfarm.common.ZstdCompressingInputStream;
 import build.buildfarm.common.ZstdDecompressingOutputStream;
 import build.buildfarm.common.ZstdDecompressingOutputStream.FixedBufferPool;
@@ -82,10 +81,11 @@ import com.google.common.cache.CacheLoader;
 import com.google.common.cache.LoadingCache;
 import com.google.common.cache.RemovalListener;
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.hash.HashingOutputStream;
 import com.google.common.io.ByteStreams;
+import com.google.common.util.concurrent.FutureCallback;
+import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
 import com.google.common.util.concurrent.UncheckedExecutionException;
@@ -105,6 +105,8 @@ import java.io.FilterOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.nio.channels.ClosedByInterruptException;
@@ -114,10 +116,10 @@ import java.nio.file.FileStore;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.AbstractMap;
-import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashSet;
 import java.util.List;
@@ -139,6 +141,7 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.logging.Level;
+import java.util.stream.Stream;
 import javax.annotation.concurrent.GuardedBy;
 import lombok.Getter;
 import lombok.extern.java.Log;
@@ -182,11 +185,9 @@ public abstract class CASFileCache implements ContentAddressableStorage {
   protected final ConcurrentMap<String, Entry> storage;
   private final Consumer<Digest> onPut;
   private final Consumer<Iterable<Digest>> onExpire;
-  private final Executor accessRecorder;
   private final ExecutorService expireService;
-  private LRUDB db;
+  private final TextLRUDB db = new TextLRUDB();
   private FileStoreMover fileStoreMover;
-  private volatile Deadline saveLRUAfter = Deadline.after(10, MINUTES);
   private final Path lru;
 
   private final FixedBufferPool zstdBufferPool;
@@ -213,10 +214,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
           .expireAfterAccess(1, HOURS)
           .removalListener(
               (RemovalListener<Digest, SettableFuture<Long>>)
-                  notification -> {
-                    // no effect if already done
-                    notification.getValue().setException(new IOException("write cancelled"));
-                  })
+                  notification -> cancelWriteFuture(notification.getValue()))
           .build(
               new CacheLoader<>() {
                 @SuppressWarnings("NullableProblems")
@@ -235,22 +233,18 @@ public abstract class CASFileCache implements ContentAddressableStorage {
 
   protected FileStore fileStore; // bound to root
   protected long blockSize = DEFAULT_BLOCK_SIZE;
-  protected transient long sizeInBytes = 0;
+
+  // The LRU sentinel header is constructed once and handed to the Evictor; the evictor thread
+  // becomes its sole writer after start(). Startup scan populates the LRU before start() runs.
   protected final transient Entry header = new SentinelEntry();
-  protected volatile long unreferencedEntryCount = 0;
+  protected final Evictor evictor;
 
   private State state = new State();
 
-  @GuardedBy("this")
-  private long removedEntrySize = 0;
-
-  @GuardedBy("this")
-  private int removedEntryCount = 0;
-
   private Thread prometheusMetricsThread;
 
-  public synchronized long size() {
-    return sizeInBytes;
+  public long size() {
+    return evictor.currentTotalBytes();
   }
 
   public long maxSize() {
@@ -261,24 +255,36 @@ public abstract class CASFileCache implements ContentAddressableStorage {
     return storage.size();
   }
 
+  /**
+   * Number of LIVE entries currently linked on the LRU. Most linked entries are unreferenced
+   * eviction candidates, but a concurrent acquire can temporarily leave a referenced entry linked;
+   * the sweep's refcount recheck still governs eviction. Best-effort operator-visibility metric;
+   * not consulted for any admission or capacity decision.
+   */
   public long unreferencedEntryCount() {
-    return unreferencedEntryCount;
+    return evictor.currentUnreferencedCount();
   }
 
   public long directoryStorageCount() {
     return 0;
   }
 
-  public synchronized int getEvictedCount() {
-    int count = removedEntryCount;
-    removedEntryCount = 0;
-    return count;
+  public int getEvictedCount() {
+    return evictor.getEvictedCount();
   }
 
-  public synchronized long getEvictedSize() {
-    long size = removedEntrySize;
-    removedEntrySize = 0;
-    return size;
+  public long getEvictedSize() {
+    return evictor.getEvictedSize();
+  }
+
+  @VisibleForTesting
+  Evictor evictorForTesting() {
+    return evictor;
+  }
+
+  @VisibleForTesting
+  Entry headerForTesting() {
+    return header;
   }
 
   public record CacheScanResults(
@@ -332,11 +338,65 @@ public abstract class CASFileCache implements ContentAddressableStorage {
       @Nullable ContentAddressableStorage delegate,
       boolean delegateSkipLoad,
       InputStreamFactory externalInputStreamFactory) {
+    this(
+        root,
+        maxSizeInBytes,
+        maxEntrySizeInBytes,
+        hexBucketLevels,
+        expireService,
+        accessRecorder,
+        storage,
+        zstdBufferPool,
+        onPut,
+        onExpire,
+        delegate,
+        delegateSkipLoad,
+        externalInputStreamFactory,
+        /* lowBytes= */ 0, // sentinel; full-arg constructor fills in defaultLowBytes
+        Evictor.DEFAULT_WAKE_BUDGET_NANOS,
+        Evictor.DEFAULT_IDLE_HEARTBEAT_NANOS,
+        Clock.systemUTC());
+  }
+
+  /**
+   * Fallback low-watermark byte budget for direct constructor callers that pass {@code lowBytes <=
+   * 0}. Production callers go through {@code Worker.computeLowBytes}, which derives a percent-aware
+   * target; this 80% fallback is for tests and programmatic constructions without a {@link Cas}
+   * config in hand.
+   */
+  private static long defaultLowBytes(long maxSizeInBytes) {
+    return maxSizeInBytes * 80 / 100;
+  }
+
+  /**
+   * Full-arg constructor accepting evictor tunables explicitly. Used by tests that need to exercise
+   * specific watermarks / sweep budgets / heartbeats, and by the public constructor which fills in
+   * the defaults. {@code lowBytes <= 0} is the sentinel for "use {@link #defaultLowBytes(long)}";
+   * callers that have a Cas config with an unset {@code lowWatermarkPercent} pass 0 through to opt
+   * into the default.
+   */
+  public CASFileCache(
+      Path root,
+      long maxSizeInBytes,
+      long maxEntrySizeInBytes,
+      int hexBucketLevels,
+      ExecutorService expireService,
+      Executor accessRecorder,
+      ConcurrentMap<String, Entry> storage,
+      FixedBufferPool zstdBufferPool,
+      Consumer<Digest> onPut,
+      Consumer<Iterable<Digest>> onExpire,
+      @Nullable ContentAddressableStorage delegate,
+      boolean delegateSkipLoad,
+      InputStreamFactory externalInputStreamFactory,
+      long lowBytes,
+      long wakeBudgetNanos,
+      long idleHeartbeatNanos,
+      Clock clock) {
     this.root = root;
     this.maxSizeInBytes = maxSizeInBytes;
     this.maxEntrySizeInBytes = maxEntrySizeInBytes;
     this.expireService = expireService;
-    this.accessRecorder = accessRecorder;
     this.storage = storage;
     this.onPut = onPut;
     this.onExpire = onExpire;
@@ -346,6 +406,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
         new EmptyInputStreamFactory(
             new FailoverInputStreamFactory(this::newTransparentInput, externalInputStreamFactory));
     this.zstdBufferPool = zstdBufferPool;
+    long effectiveLowBytes = lowBytes > 0 ? lowBytes : defaultLowBytes(maxSizeInBytes);
 
     lru = root.resolve("lru.txt");
 
@@ -367,6 +428,126 @@ public abstract class CASFileCache implements ContentAddressableStorage {
     entryPathStrategy = new HexBucketEntryPathStrategy(root, hexBucketLevels);
 
     header.before = header.after = header;
+
+    this.evictor =
+        new Evictor(
+            new EvictorBackingImpl(),
+            expireService,
+            clock,
+            header,
+            maxSizeInBytes,
+            effectiveLowBytes,
+            wakeBudgetNanos,
+            idleHeartbeatNanos,
+            db,
+            lru);
+  }
+
+  /**
+   * Implementation of the {@link CasEvictorBacking} contract this cache provides to its evictor.
+   */
+  private final class EvictorBackingImpl implements CasEvictorBacking {
+    @Override
+    public @Nullable Entry lookupEntry(String key) {
+      Entry e = storage.get(key);
+      // The sentinel placeholder returned by getEntry() when state is STARTING/STOPPED is
+      // never published to MPSC queues, but a paranoid drain-side check costs nothing.
+      return (e instanceof SentinelEntry) ? null : e;
+    }
+
+    @Override
+    public @Nullable Entry safeStorageRemoval(String key, long size) throws IOException {
+      Digest digest = entryDigest(key, size);
+      if (digest == null) {
+        throw new IOException("could not recover digest for storage key " + key);
+      }
+      return CASFileCache.this.safeStorageRemoval(digest, key);
+    }
+
+    @Override
+    public void deleteExpiredKey(String key, long size) throws IOException {
+      Digest digest = entryDigest(key, size);
+      if (digest == null) {
+        throw new IOException("could not recover digest for expired key " + key);
+      }
+      CASFileCache.this.deleteExpiredKey(digest, key);
+    }
+
+    @Override
+    public void expireEntryFallback(String key, long size) {
+      FileEntryKey parsed = parseFileEntryKey(key, size);
+      if (parsed != null) {
+        if (CASFileCache.this.expireEntryFallback(parsed)) {
+          Thread.currentThread().interrupt();
+        }
+      } else {
+        // Unparseable key: the blob can't be offloaded before the evictor deletes it. Should never
+        // happen for a getKey()-produced key, so log loudly rather than dropping it silently.
+        log.log(Level.SEVERE, format("error parsing expired key %s", key));
+      }
+    }
+
+    @Override
+    public void invalidateWriteForKey(String key, long size) {
+      FileEntryKey parsed = parseFileEntryKey(key, size);
+      if (parsed == null) {
+        return;
+      }
+      // Remove from writesInProgress synchronously so a post-eviction write cannot observe the
+      // stale completed future. The RemovalListener dispatches only listener completion off-thread.
+      invalidateWrite(parsed.digest());
+    }
+
+    @Override
+    public void restoreEntryAfterRaceLoss(String key, Entry replacement) {
+      CASFileCache.this.restoreEntryAfterRaceLoss(key, replacement);
+    }
+
+    @Override
+    public long onDiskSize(Entry entry) {
+      return estimateSizeOnDisk(entry.size, blockSize, /* isHardlink= */ false);
+    }
+
+    @Override
+    public void onEntryEvicted(Entry entry) {
+      // Drive any subclass-level directory cleanup (LegacyDirectoryCFC's directoriesIndex
+      // drain). The returned futures are best-effort: we kick them off and don't wait;
+      // they're shipped to expireService so the evictor sweep continues.
+      List<ListenableFuture<Void>> futures = unlinkAndExpireDirectories(entry, expireService);
+      for (ListenableFuture<Void> future : futures) {
+        future.addListener(
+            () -> {
+              try {
+                future.get();
+              } catch (Exception e) {
+                log.log(Level.WARNING, "directory expiration failed for " + entry.key, e);
+              }
+            },
+            expireService);
+      }
+    }
+
+    @Override
+    public void onDigestFullyExpired(String key, long size) {
+      FileEntryKey parsed = parseFileEntryKey(key, size);
+      if (parsed == null) {
+        // Unparseable key — best effort: increment the per-digest expiry counter only.
+        expiredKeyCounter.inc();
+        return;
+      }
+      // Duplicate-suppression: if the flipped-executable variant is still in storage, the
+      // digest is not yet fully expired and onExpire should NOT fire.
+      String otherKey = getKey(parsed.digest(), !parsed.isExecutable());
+      if (storage.containsKey(otherKey)) {
+        return;
+      }
+      expiredKeyCounter.inc();
+      try {
+        onExpire.accept(ImmutableList.of(parsed.digest()));
+      } catch (RuntimeException e) {
+        log.log(Level.WARNING, "onExpire callback threw for " + parsed.digest(), e);
+      }
+    }
   }
 
   protected static Digest keyToDigest(String key, long size, DigestUtil digestUtil)
@@ -440,16 +621,22 @@ public abstract class CASFileCache implements ContentAddressableStorage {
       Consumer<String> onContains) {
     String key = getKey(digest, isExecutable);
     Entry entry = getEntry(key);
-    if (entry != null && entry.referenceCount < 0) {
+    if (entry == null) {
+      return false;
+    }
+    // getEntry returns a placeholder when storage misses and we're not in a running
+    // state — recover by reading the on-disk size directly.
+    long size = entry.size;
+    if (entry.isPlaceholder()) {
       try {
-        entry = new Entry(key, Files.size(getPath(digest, key)), null);
+        size = Files.size(getPath(digest, key));
       } catch (IOException e) {
         return false;
       }
     }
-    if (entry != null && (digest.getSize() < 0 || digest.getSize() == entry.size)) {
+    if (digest.getSize() < 0 || digest.getSize() == size) {
       if (result != null) {
-        result.mergeFrom(DigestUtil.toDigest(digest)).setSizeBytes(entry.size);
+        result.mergeFrom(DigestUtil.toDigest(digest)).setSizeBytes(size);
       }
       onContains.accept(key);
       return true;
@@ -457,56 +644,22 @@ public abstract class CASFileCache implements ContentAddressableStorage {
     return false;
   }
 
-  private void saveLRU() {
-    if (db == null) {
-      return;
-    }
-    List<SizeEntry> list = lruSizeEntryList();
-    try {
-      synchronized (lru) {
-        db.save(list.iterator(), lru);
-      }
-    } catch (Exception e) {
-      log.log(Level.SEVERE, "error saving lru state", e);
-    }
-  }
-
-  /** Not reentrant, not thread safe */
-  private void maybeSaveLRU() {
-    if (saveLRUAfter == null || !saveLRUAfter.isExpired()) {
-      return;
-    }
-    saveLRUAfter = null;
-    expireService.execute(
-        () -> {
-          try {
-            saveLRU();
-          } finally {
-            saveLRUAfter = Deadline.after(10, MINUTES);
-          }
-        });
-  }
-
+  /**
+   * Forward access notifications to the evictor's lossy {@code accessEvents} queue. The evictor
+   * thread is the sole writer of the LRU, so a recordAccess from any other thread is just an MPSC
+   * offer. Drop-newest on full degrades recency only, never correctness.
+   *
+   * <p>The {@code Iterable} signature is permissive, so a mutable caller-owned collection could be
+   * iterated mid-mutation. Snapshot to an immutable list at the boundary — cheap on the small lists
+   * the call sites pass (a single key for {@code contains}, the found-keys list for {@code
+   * findMissingBlobs}).
+   */
   private void accessed(Iterable<String> keys) {
-    /* could also bucket these */
-    try {
-      accessRecorder.execute(
-          () -> {
-            recordAccess(keys);
-            maybeSaveLRU();
-          });
-    } catch (RejectedExecutionException e) {
-      log.log(Level.SEVERE, format("could not record access for %d keys", Iterables.size(keys)), e);
+    ImmutableList<String> snapshot = ImmutableList.copyOf(keys);
+    if (snapshot.isEmpty()) {
+      return;
     }
-  }
-
-  private synchronized void recordAccess(Iterable<String> keys) {
-    for (String key : keys) {
-      Entry e = storage.get(key);
-      if (e != null) {
-        e.recordAccess(header);
-      }
-    }
+    evictor.recordAccess(snapshot);
   }
 
   private boolean entryExists(Entry e) {
@@ -611,17 +764,73 @@ public abstract class CASFileCache implements ContentAddressableStorage {
   @SuppressWarnings({"ResultOfMethodCallIgnored", "PMD.CompareObjectsWithEquals"})
   InputStream newLocalInput(Compressor.Value compressor, Digest digest, long offset)
       throws IOException {
-    // branch here or above for STARTING
+    // Validate compressor before taking any refcount. compressorInputStream's checkArgument
+    // would otherwise throw IAE from inside the inner try, escaping the outer IOException
+    // catch and leaking the refcount taken by e.tryAcquire() in the loop body.
+    checkArgument(
+        compressor == Compressor.Value.IDENTITY || compressor == Compressor.Value.ZSTD,
+        "unsupported compressor %s",
+        compressor);
     log.log(Level.FINER, format("getting input stream for %s", DigestUtil.toString(digest)));
     boolean isExecutable = false;
     do {
       String key = getKey(digest, isExecutable);
       Entry e = getEntry(key);
+      // Sentinel entries bypass the refcount discipline.
+      boolean haveRefcount = false;
+      boolean placeholder = e != null && e.isPlaceholder();
+      if (e != null && !(e instanceof SentinelEntry) && !placeholder) {
+        int previous = e.tryAcquire();
+        if (previous < 0) {
+          e = null;
+        } else {
+          haveRefcount = true;
+          // The acquirer does not unlink from the LRU; the evictor's sweep observes the
+          // bumped refcount via tryEvict's recheck and skips the entry. This preserves the
+          // evictor's single-writer ownership of the LRU list.
+        }
+      }
       if (e != null) {
         InputStream input = null;
         try {
-          input = compressorInputStream(compressor, Files.newInputStream(getPath(digest, key)));
-          input.skip(offset);
+          // Capture the FIS so the wrap can't leak it: if compressorInputStream's ctor
+          // throws (e.g. Zstd pipe setup), Files.newInputStream's FD would dangle until GC.
+          InputStream fis = Files.newInputStream(getPath(digest, key));
+          try {
+            input = compressorInputStream(compressor, fis);
+            // input.skip is inside the same Throwable handler as the wrap: a non-IOException
+            // throw from skip (e.g. a RuntimeException from a compressor wrapper's
+            // skip implementation) would otherwise escape the IOException-only outer
+            // catch with refcount + stream still held, pinning the entry LIVE forever.
+            input.skip(offset);
+          } catch (Exception t) {
+            try {
+              if (input != null) {
+                // close the wrapper if compressorInputStream succeeded; the wrapper
+                // owns and will close the underlying fis. Null out so the outer
+                // IOException catch's input-close block does not double-close.
+                input.close();
+                input = null;
+              } else {
+                fis.close();
+              }
+            } catch (Exception closeEx) {
+              t.addSuppressed(closeEx);
+            }
+            // The outer catch is IOException-only; a non-IOException RuntimeException (e.g.
+            // from ZstdCompressingInputStream's JNI ctor or from input.skip) would escape
+            // with the refcount taken by tryAcquire still held, pinning the entry LIVE and
+            // unevictable. Release before rethrow so the only invariant breach is the
+            // unexpected exception itself. An Error (OutOfMemoryError, LinkageError, ...) is
+            // deliberately NOT caught here: it propagates immediately without the refcount
+            // release or stream close — we make no attempt to clean up after an unrecoverable
+            // error, since the JVM state is undefined.
+            if (!(t instanceof IOException) && haveRefcount) {
+              releaseEntry(e);
+              haveRefcount = false;
+            }
+            throw t;
+          }
         } catch (IOException ioEx) {
           if (!(ioEx instanceof NoSuchFileException)) {
             readIOErrors.inc();
@@ -631,38 +840,92 @@ public abstract class CASFileCache implements ContentAddressableStorage {
                 ioEx);
           }
 
-          if (e.referenceCount >= 0) {
-            boolean removed = false;
-            synchronized (this) {
-              invalidateWrite(digest);
-              Entry removedEntry = safeStorageRemoval(digest, key);
-              if (removedEntry == e) { // Intentional reference comparison
-                unlinkEntry(removedEntry);
-                removed = true;
-              } else if (removedEntry != null) {
-                log.severe(
-                    format(
-                        "nonexistent entry %s did not match last unreferenced entry, restoring it",
-                        key));
-                storage.put(key, removedEntry);
-              }
-            }
-            if (removed && isExecutable) {
-              onExpire.accept(ImmutableList.of(digest));
-            }
+          if (haveRefcount) {
+            releaseEntry(e);
+            haveRefcount = false;
+          }
+
+          if (!(e instanceof SentinelEntry) && !placeholder) {
+            // Stale-on-disk recovery: file is gone but entry remains in storage. Drive the
+            // entry through the same eviction state machine the evictor uses, then continue.
+            // We hold no refcount here (released above), so tryEvict can succeed.
+            evictStaleEntry(e);
             e = null;
           }
+          // input.skip may have left a partially-read stream we no longer hold a refcount
+          // on; close it before returning so the caller doesn't get bare data outside the
+          // RefcountedInputStream wrapper.
+          if (input != null) {
+            try {
+              input.close();
+            } catch (IOException closeEx) {
+              ioEx.addSuppressed(closeEx);
+            }
+            input = null;
+          }
         }
-        if (e != null && e.referenceCount >= 0) {
+        if (e != null && !(e instanceof SentinelEntry) && !placeholder) {
           accessed(ImmutableList.of(key));
         }
         if (input != null) {
+          if (haveRefcount) {
+            final Entry refEntry = e;
+            return new RefcountedInputStream(input, () -> releaseEntry(refEntry));
+          }
           return input;
         }
+      }
+      if (haveRefcount) {
+        releaseEntry(e);
       }
       isExecutable = !isExecutable;
     } while (isExecutable);
     throw new NoSuchFileException(DigestUtil.toString(digest));
+  }
+
+  /**
+   * Drive an entry whose file is unexpectedly absent through the same eviction state machine the
+   * evictor uses. Used by {@link #newLocalInput} when {@code Files.newInputStream} throws {@link
+   * NoSuchFileException} on an entry whose existsDeadline has expired. The caller must hold no
+   * refcount on {@code e}.
+   */
+  private void evictStaleEntry(Entry e) {
+    try {
+      evictor.offerStaleEntry(e);
+    } catch (InterruptedException ie) {
+      Thread.currentThread().interrupt();
+      log.log(Level.WARNING, "interrupted enqueueing stale entry " + e.key, ie);
+    } catch (IOException ioe) {
+      log.log(Level.WARNING, "failed enqueueing stale entry " + e.key, ioe);
+    }
+  }
+
+  /**
+   * Drop one refcount on {@code e}; on 1->0 transition, enqueue the entry into the evictor's
+   * insertion queue so it lands on the LRU. The caller must hold a real reference to {@code e} —
+   * looking up storage.get(key) at release time can return a different Entry inserted after the
+   * caller's tryAcquire, causing underflow on the replacement or a leak on the original.
+   *
+   * <p>The insertion queue is unbounded because this notification is must-not-lose: dropping the
+   * final release would leave a charged, unreferenced entry off the LRU.
+   */
+  protected void releaseEntry(Entry e) {
+    if (e.release()) {
+      try {
+        evictor.offerInsertion(e);
+      } catch (InterruptedException ie) {
+        Thread.currentThread().interrupt();
+        log.log(
+            Level.WARNING,
+            "interrupted during entry release for " + e.key + "; entry may delay landing on LRU",
+            ie);
+      } catch (IOException ioe) {
+        log.log(
+            Level.SEVERE,
+            "failed to enqueue released entry for " + e.key + "; entry may leak from LRU",
+            ioe);
+      }
+    }
   }
 
   @Override
@@ -827,6 +1090,15 @@ public abstract class CASFileCache implements ContentAddressableStorage {
 
   void invalidateWrite(Digest digest) {
     writesInProgress.invalidate(digest);
+  }
+
+  private void cancelWriteFuture(SettableFuture<Long> future) {
+    Runnable cancel = () -> future.setException(new IOException("write cancelled"));
+    try {
+      expireService.execute(cancel);
+    } catch (RejectedExecutionException e) {
+      cancel.run();
+    }
   }
 
   // TODO stop ignoring onExpiration
@@ -1345,7 +1617,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
     fileStore = Files.getFileStore(root);
     if (fileStoreMover == null) {
       fileStoreMover = FileStoreMover.probe(root);
-      db = new TextLRUDB(fileStoreMover);
+      db.setFileStoreMover(fileStoreMover);
     }
     try {
       blockSize = fileStore.getBlockSize();
@@ -1359,27 +1631,18 @@ public abstract class CASFileCache implements ContentAddressableStorage {
     this.blockSize = blockSize;
   }
 
-  @SuppressWarnings({"PMD.CompareObjectsWithEquals"})
-  private synchronized List<SizeEntry> lruSizeEntryList() {
-    /**
-     * Steps the entries in order from oldest to newest access The order is used here to insert into
-     * the lru on load
-     */
-    List<SizeEntry> list = new ArrayList<>(storage.size());
-    for (Entry current = header.after; current != header; current = checkNotNull(current.after)) {
-      list.add(new SizeEntry(current.key, current.size));
-    }
-    return list;
+  @VisibleForTesting
+  void setSizeInBytesForTesting(long sizeInBytes) {
+    evictor.setTotalBytesForTesting(sizeInBytes);
   }
 
-  public synchronized void stop() throws IOException, InterruptedException {
+  public void stop() throws IOException, InterruptedException {
     if (prometheusMetricsThread != null) {
       prometheusMetricsThread.interrupt();
       prometheusMetricsThread.join();
     }
-    // lock ordering, [this] -> [lru]
-    // path used as lock due to isolation by filename
-    saveLRU();
+    // Final snapshot + evictor thread drain happens inside Evictor.stop.
+    evictor.stop();
     state.stop();
   }
 
@@ -1404,11 +1667,22 @@ public abstract class CASFileCache implements ContentAddressableStorage {
     return listeningDecorator(expireService)
         .submit(
             () -> {
+              // scanRoot mutates the LRU and totalBytes directly; the evictor's
+              // single-LRU-writer invariant only kicks in once the evictor is running. If a
+              // caller (e.g., a test fixture) eagerly started the evictor, stop it now and
+              // restart after the scan. In production start() runs exactly once with the
+              // evictor not yet started, and this stop() is a no-op.
+              try {
+                evictor.stop();
+              } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                throw ie;
+              }
               startRoutine(onStartPut, removeDirectoryService, skipLoad);
               synchronized (this) {
-                saveLRUAfter = Deadline.after(10, MINUTES);
                 checkState(state.setReadOnly(!writable));
               }
+              evictor.start();
               return null;
             });
   }
@@ -1546,7 +1820,28 @@ public abstract class CASFileCache implements ContentAddressableStorage {
       }
     }
 
-    // TODO test for hex bins
+    // Sweep any orphan _removed files left behind by JVM crashes between
+    // safeStorageRemoval's rename and the async Files.delete actually running. The basename
+    // ends in "_removed" — no parseFileEntryKey path ever sees this suffix.
+    Set<Path> orphansToDelete = null;
+    for (Path file : files) {
+      if (file.getFileName().toString().endsWith("_removed")) {
+        if (orphansToDelete == null) {
+          orphansToDelete = new HashSet<>();
+        }
+        orphansToDelete.add(file);
+        deleteFilesBuilder.add(file);
+      }
+    }
+    if (orphansToDelete != null) {
+      files.removeAll(orphansToDelete);
+      log.log(
+          Level.INFO,
+          format(
+              "scanRoot: reclaiming %d orphan _removed files left by prior crashes",
+              orphansToDelete.size()));
+    }
+
     try (BufferedReader br = Files.newBufferedReader(lru)) {
       for (SizeEntry entry : db.entries(br)) {
         // ignore files in the lru that are not present in the directories
@@ -1561,16 +1856,14 @@ public abstract class CASFileCache implements ContentAddressableStorage {
           progress.complete();
         }
       }
-      // prevent the lru db from being processed -> removed in the purge below
-      files.remove(lru);
     } catch (NoSuchFileException e) {
       // ignore - LRU file doesn't exist, will scan all files
     } catch (Exception e) {
       // Handle corrupted LRU file - delete it and fall back to full scan
       log.log(
           Level.WARNING,
-          "LRU file is corrupted and cannot be parsed. Deleting corrupted LRU file and falling back"
-              + " to full cache scan.",
+          "LRU file is corrupted and cannot be parsed. Deleting corrupted LRU file and falling"
+              + " back to full cache scan.",
           e);
       try {
         Files.deleteIfExists(lru);
@@ -1580,6 +1873,25 @@ public abstract class CASFileCache implements ContentAddressableStorage {
       }
       // Continue with full scan - all files will be processed in the loop below
     }
+    files.remove(lru);
+    // AtomicFileWriter tmp orphans (`lru.txt.tmp.<uuid>`) from JVM crashes live at the cache
+    // root. They're in `files` whenever hexBucketLevels == 0 (the bucket IS the root), so we
+    // also remove them from `files` to keep the pool below from re-processing them and the
+    // later async delete from racing with itself (NoSuchFileException SEVERE-log spam).
+    String snapshotTmpPrefix = lru.getFileName().toString() + ".tmp.";
+    Set<Path> tmpOrphans = new HashSet<>();
+    try (Stream<Path> rootStream = Files.list(root)) {
+      rootStream
+          .filter(p -> p.getFileName().toString().startsWith(snapshotTmpPrefix))
+          .forEach(tmpOrphans::add);
+    } catch (NoSuchFileException e) {
+      // Root dir doesn't exist yet — initializeRootDirectory will create it.
+    }
+    if (!tmpOrphans.isEmpty()) {
+      files.removeAll(tmpOrphans);
+      deleteFilesBuilder.addAll(tmpOrphans);
+    }
+
     for (Path file : files) {
       String basename = file.getFileName().toString();
       pool.execute(
@@ -1624,7 +1936,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
     } else {
       // if cas is full or entry is oversized or empty, mark file for later deletion.
       long size = entry.size();
-      if (sizeInBytes + estimateSizeOnDisk(size, blockSize, /* isHardlink= */ false)
+      if (evictor.currentTotalBytes() + estimateSizeOnDisk(size, blockSize, /* isHardlink= */ false)
               > maxSizeInBytes
           || size > maxEntrySizeInBytes
           || size == 0) {
@@ -1643,15 +1955,22 @@ public abstract class CASFileCache implements ContentAddressableStorage {
         } else {
           String key = fileEntryKey.key();
           // populate key if it is not currently stored.
-          Entry e = new Entry(key, size, Deadline.after(10, SECONDS));
+          Entry e = Entry.orphan(key, size, Deadline.after(10, SECONDS));
           checkState(storage.put(e.key, e) == null, key);
           onStartPut.accept(fileEntryKey.digest());
-          synchronized (this) {
-            if (e.decrementReference(header)) {
-              unreferencedEntryCount++;
+          // Startup runs before the evictor thread starts, so the LRU is pre-seeded directly.
+          // Reserve the bytes through the evictor so its totalBytes accounting is correctly
+          // seeded before the loop begins. The parallel scan pool calls into here concurrently,
+          // so guard the LRU pointer mutation with a synchronized block on the header sentinel —
+          // pre-start contention on this lock is bounded by scan-pool size.
+          long diskSize = estimateSizeOnDisk(size, blockSize, /* isHardlink= */ false);
+          synchronized (header) {
+            if (!e.isLinked() && e.state() == Entry.State.LIVE && e.refCount() == 0) {
+              e.addBefore(header);
+              evictor.noteUnreferencedAtStartup();
             }
-            sizeInBytes += estimateSizeOnDisk(size, blockSize, /* isHardlink= */ false);
           }
+          evictor.addBytesAtStartup(diskSize);
         }
       }
     }
@@ -1687,10 +2006,8 @@ public abstract class CASFileCache implements ContentAddressableStorage {
     return digestFilename(digest) + (isExecutable ? "_exec" : "");
   }
 
-  public synchronized void decrementReference(String inputFile) throws IOException {
-    if (decrementInputReferences(ImmutableList.of(inputFile)) > 0) {
-      notify();
-    }
+  public void decrementReference(String inputFile) throws IOException {
+    decrementInputReferences(ImmutableList.of(inputFile));
   }
 
   public abstract void decrementReferences(
@@ -1699,9 +2016,8 @@ public abstract class CASFileCache implements ContentAddressableStorage {
       DigestFunction.Value digestFunction)
       throws IOException, InterruptedException;
 
-  @SuppressWarnings("NonAtomicOperationOnVolatileField")
   protected int decrementInputReferences(Iterable<String> inputFiles) {
-    int entriesDereferenced = 0;
+    int linked = 0;
     for (String input : inputFiles) {
       checkNotNull(input);
       Entry e = storage.get(input);
@@ -1711,12 +2027,22 @@ public abstract class CASFileCache implements ContentAddressableStorage {
       if (!e.key.equals(input)) {
         throw new RuntimeException("ERROR: entry retrieved: " + e.key + " != " + input);
       }
-      if (e.decrementReference(header)) {
-        entriesDereferenced++;
-        unreferencedEntryCount++;
+      if (e.release()) {
+        try {
+          evictor.offerInsertion(e);
+          linked++;
+        } catch (InterruptedException ie) {
+          Thread.currentThread().interrupt();
+          log.log(Level.WARNING, "interrupted during decrementInputReferences of " + e.key, ie);
+        } catch (IOException ioe) {
+          log.log(
+              Level.SEVERE,
+              "evictor backpressure during decrementInputReferences of " + e.key,
+              ioe);
+        }
       }
     }
-    return entriesDereferenced;
+    return linked;
   }
 
   public Path getPath(Digest digest, String filename) {
@@ -1749,27 +2075,14 @@ public abstract class CASFileCache implements ContentAddressableStorage {
     return fileEntryKey == null ? null : fileEntryKey.digest();
   }
 
-  private synchronized void dischargeAndNotify(String key, long size) {
-    discharge(key, size);
-    notify();
-  }
-
-  protected synchronized void discharge(String key, long size) {
+  /**
+   * Discharge a producer reservation that did not progress to a committed entry — e.g. a cancelled
+   * write, a digest mismatch, an open-output error. Routes the byte refund through the evictor's
+   * totalBytes accounting.
+   */
+  private void dischargeReservation(long size) {
     long diskSize = estimateSizeOnDisk(size, blockSize, /* isHardlink= */ false);
-    sizeInBytes -= diskSize;
-    removedEntryCount++;
-    removedEntrySize += diskSize;
-  }
-
-  @GuardedBy("this")
-  private void unlinkEntry(Entry entry) throws IOException {
-    try {
-      dischargeEntry(entry, expireService);
-    } catch (Exception e) {
-      throw new IOException(e);
-    }
-    // technically we should attempt to remove the file here,
-    // but we're only called in contexts where it doesn't exist...
+    evictor.discharge(diskSize);
   }
 
   protected String getDirectoryKey(Digest digest) {
@@ -1781,152 +2094,20 @@ public abstract class CASFileCache implements ContentAddressableStorage {
     return getPath(digest, getDirectoryKey(digest));
   }
 
-  @VisibleForTesting
-  @GuardedBy("this")
-  @SuppressWarnings("PMD.CompareObjectsWithEquals")
-  Entry waitForLastUnreferencedEntry(long blobSizeInBytes) throws InterruptedException {
-    while (header.after == header) { // Intentional reference comparison
-      if (storage.isEmpty()) {
-        throw new IllegalStateException(
-            "CASFileCache::expireEntry("
-                + blobSizeInBytes
-                + ") there are no keys to wait for expiration on");
-      }
-      // The detailed walk is O(N) over storage and is only used for diagnostics. At
-      // hundreds-of-millions of entries it dominates each wait cycle while the global
-      // monitor on `this` is held. Gate it behind FINE; emit a lightweight INFO
-      // summary on the production path.
-      if (log.isLoggable(Level.FINE)) {
-        logDetailedExpireStats(blobSizeInBytes);
-      } else {
-        log.log(
-            Level.INFO,
-            format(
-                "CASFileCache::expireEntry(%d) waiting: %d bytes, %d keys",
-                blobSizeInBytes, sizeInBytes, storage.size()));
-      }
-      wait();
-      if (sizeInBytes <= maxSizeInBytes) {
-        return null;
-      }
-    }
-    return header.after;
-  }
-
-  @GuardedBy("this")
-  @SuppressWarnings("PMD.CompareObjectsWithEquals")
-  private void logDetailedExpireStats(long blobSizeInBytes) {
-    int references = 0;
-    int keys = 0;
-    int min = -1;
-    int max = 0;
-    String minkey = null;
-    String maxkey = null;
-    log.log(
-        Level.FINE,
-        format(
-            "CASFileCache::expireEntry(%d) header(%s): { after: %s, before: %s }",
-            blobSizeInBytes, header.hashCode(), header.after.hashCode(), header.before.hashCode()));
-    for (Map.Entry<String, Entry> pe : storage.entrySet()) {
-      String key = pe.getKey();
-      Entry e = pe.getValue();
-      if (e.referenceCount > max) {
-        max = e.referenceCount;
-        maxkey = key;
-      }
-      if (min == -1 || e.referenceCount < min) {
-        min = e.referenceCount;
-        minkey = key;
-      }
-      if (e.referenceCount == 0) {
-        log.log(
-            Level.FINE,
-            format(
-                "CASFileCache::expireEntry(%d) unreferenced entry(%s): { after: %s, before: %s }",
-                blobSizeInBytes,
-                e.hashCode(),
-                e.after == null ? null : e.after.hashCode(),
-                e.before == null ? null : e.before.hashCode()));
-      }
-      references += e.referenceCount;
-      keys++;
-    }
-    log.log(
-        Level.FINE,
-        format(
-            "CASFileCache::expireEntry(%d) unreferenced list is empty, %d bytes, %d keys with %d"
-                + " references, min(%d, %s), max(%d, %s)",
-            blobSizeInBytes, sizeInBytes, keys, references, min, minkey, max, maxkey));
-  }
-
-  protected abstract List<ListenableFuture<Void>> unlinkAndExpireDirectories(
-      Entry entry, ExecutorService service);
-
-  protected ListenableFuture<Entry> dischargeEntryFuture(Entry entry, ExecutorService service) {
-    List<ListenableFuture<Void>> directoryExpirationFutures =
-        unlinkAndExpireDirectories(entry, service);
-    discharge(entry.key, entry.size);
-    return whenAllComplete(directoryExpirationFutures)
-        .call(
-            () -> {
-              Exception expirationException = null;
-              for (ListenableFuture<Void> directoryExpirationFuture : directoryExpirationFutures) {
-                try {
-                  directoryExpirationFuture.get();
-                } catch (ExecutionException e) {
-                  Throwable cause = e.getCause();
-                  if (cause instanceof Exception) {
-                    expirationException = (Exception) cause;
-                  } else {
-                    log.log(
-                        Level.SEVERE,
-                        "undeferrable exception during discharge of " + entry.key,
-                        cause);
-                    // errors and the like, avoid any deferrals
-                    Throwables.throwIfUnchecked(cause);
-                    throw new RuntimeException(cause);
-                  }
-                } catch (InterruptedException e) {
-                  // unlikely, all futures must be complete
-                }
-              }
-              if (expirationException != null) {
-                throw expirationException;
-              }
-              return entry;
-            },
-            service);
-  }
-
-  @GuardedBy("this")
-  private void dischargeEntry(Entry entry, ExecutorService service) throws Exception {
-    Exception expirationException = null;
-    for (ListenableFuture<Void> directoryExpirationFuture :
-        unlinkAndExpireDirectories(entry, service)) {
-      do {
-        try {
-          directoryExpirationFuture.get();
-        } catch (ExecutionException e) {
-          Throwable cause = e.getCause();
-          if (cause instanceof Exception) {
-            expirationException = (Exception) cause;
-          } else {
-            log.log(Level.SEVERE, "undeferrable exception during discharge of " + entry.key, cause);
-            // errors and the like, avoid any deferrals
-            Throwables.throwIfUnchecked(cause);
-            throw new RuntimeException(cause);
-          }
-        } catch (InterruptedException e) {
-          // FIXME add some suppression
-          expirationException = e;
-        }
-      } while (!directoryExpirationFuture.isDone());
-    }
-    // only discharge after all the directories are gone, or their removal failed
-    discharge(entry.key, entry.size);
-    if (expirationException != null) {
-      throw expirationException;
-    }
+  /**
+   * Hook for subclasses to wire directory-level cleanup into eviction. The contract is now "called
+   * by the evictor on a successfully-evicted Entry"; the historical {@code ListenableFuture<Void>}
+   * return type is preserved so subclass overrides need no signature change. The Evictor's evictOne
+   * calls this synchronously on the evictor thread between safeStorageRemoval and the async {@code
+   * deleteExpiredKey} dispatch; an override that needs off-thread work should return a future that
+   * completes asynchronously.
+   *
+   * <p>Default implementation: no extra cleanup beyond the standard delete; returns one
+   * already-complete future.
+   */
+  protected List<ListenableFuture<Void>> unlinkAndExpireDirectories(
+      Entry entry, ExecutorService service) {
+    return ImmutableList.of(immediateFuture(null));
   }
 
   // clears the interrupted status
@@ -1934,6 +2115,62 @@ public abstract class CASFileCache implements ContentAddressableStorage {
     return Thread.interrupted()
         || e.getCause() instanceof InterruptedException
         || e instanceof ClosedByInterruptException;
+  }
+
+  /**
+   * Race-loss recovery: a {@code safeStorageRemoval} on this {@code key} returned a different
+   * {@link Entry} than the caller expected (a concurrent writer landed an Entry between the
+   * caller's tryEvict and the removal). Restore it under the same per-key lock that {@code
+   * safeStorageInsertion} acquires so this is atomic with concurrent insertion. If yet-another
+   * writer has already published a newer Entry by the time we get the lock, the replacement is
+   * orphaned and we discharge its bytes to avoid a slow totalBytes leak.
+   */
+  private void restoreEntryAfterRaceLoss(String key, Entry replacement) {
+    Lock lock;
+    try {
+      lock = keyLocks.get(key);
+    } catch (ExecutionException e) {
+      throw new RuntimeException(e.getCause());
+    }
+    boolean restored;
+    lock.lock();
+    try {
+      Entry existing = storage.putIfAbsent(key, replacement);
+      restored = existing == null;
+      if (!restored) {
+        log.log(
+            Level.SEVERE,
+            "race-loss restore for "
+                + key
+                + " collided with newer entry; discharging orphan bytes");
+        evictor.discharge(estimateSizeOnDisk(replacement.size, blockSize, /* isHardlink= */ false));
+      }
+    } finally {
+      lock.unlock();
+    }
+    // If the replacement has no holder (refCount==0) and isn't already on the LRU, enqueue it
+    // so the evictor's sweep can find it. Without this, the bytes stay in totalBytes but the
+    // entry isn't reachable from a sweep — only a subsequent referenceIfExists -> release
+    // cycle would re-enqueue it. The drain-side guard in onInsertion rejects already-linked
+    // or non-LIVE entries, so this is safe to call unconditionally for refCount==0.
+    if (restored && replacement.refCount() == 0) {
+      try {
+        evictor.offerInsertion(replacement);
+      } catch (InterruptedException ie) {
+        Thread.currentThread().interrupt();
+        log.log(
+            Level.WARNING,
+            "interrupted re-enqueueing race-loss replacement for "
+                + key
+                + "; entry may delay landing on LRU",
+            ie);
+      } catch (IOException ioe) {
+        log.log(
+            Level.SEVERE,
+            "failed to re-enqueue race-loss replacement for " + key + "; entry may leak from LRU",
+            ioe);
+      }
+    }
   }
 
   protected Entry safeStorageInsertion(String key, Entry entry) {
@@ -1966,22 +2203,31 @@ public abstract class CASFileCache implements ContentAddressableStorage {
       throw new IOException(e);
     }
 
-    Entry entry;
+    Entry entry = null;
+    boolean detached = false;
     lock.lock();
-    // why are we splitting IO between this and dischargeEntryFuture?
     try {
       if (key.endsWith("_dir")) {
         Files.move(path, expiredPath, ATOMIC_MOVE, REPLACE_EXISTING);
       } else {
-        Files.createLink(expiredPath, path);
+        try {
+          Files.createLink(expiredPath, path);
+        } catch (FileAlreadyExistsException e) {
+          Files.delete(expiredPath);
+          Files.createLink(expiredPath, path);
+        }
         deleteExpiredPath = true;
         Files.delete(path);
         deleteExpiredPath = false;
       }
+      detached = true;
     } catch (NoSuchFileException e) {
       // ignore, already removed
+      detached = true;
     } finally {
-      entry = storage.remove(key);
+      if (detached) {
+        entry = storage.remove(key);
+      }
       if (deleteExpiredPath) {
         // only valid for files with 2-step
         try {
@@ -1994,76 +2240,6 @@ public abstract class CASFileCache implements ContentAddressableStorage {
     }
     // the directory remains, guess we should get the service in here??
     return entry;
-  }
-
-  @SuppressWarnings({"NonAtomicOperationOnVolatileField", "PMD.CompareObjectsWithEquals"})
-  @GuardedBy("this")
-  private ListenableFuture<Entry> expireEntry(long blobSizeInBytes, ExecutorService service)
-      throws IOException, InterruptedException {
-    for (Entry e = waitForLastUnreferencedEntry(blobSizeInBytes);
-        e != null;
-        e = waitForLastUnreferencedEntry(blobSizeInBytes)) {
-      if (e.referenceCount != 0) {
-        throw new IllegalStateException(
-            "ERROR: Reference counts lru ordering has not been maintained correctly, attempting to"
-                + " expire referenced (or negatively counted) content "
-                + e.key
-                + " with "
-                + e.referenceCount
-                + " references");
-      }
-      boolean interrupted = false;
-      FileEntryKey fileEntryKey = null;
-      if (!e.key.endsWith("_dir")) {
-        fileEntryKey = parseFileEntryKey(e.key, e.size);
-        if (fileEntryKey == null) {
-          log.log(Level.SEVERE, format("error parsing expired key %s", e.key));
-        } else {
-          try {
-            expireEntryFallback(fileEntryKey);
-          } catch (IOException ioEx) {
-            interrupted = causedByInterrupted(ioEx);
-          }
-          invalidateWrite(fileEntryKey.digest());
-        }
-      }
-      // Reuse the parsed blob digest where we have one; recover it from a `_dir` key otherwise.
-      Digest digest = fileEntryKey != null ? fileEntryKey.digest() : entryDigest(e.key, e.size);
-      Entry removedEntry = safeStorageRemoval(digest, e.key);
-      // reference compare on purpose
-      if (removedEntry == e) {
-        ListenableFuture<Entry> entryFuture = dischargeEntryFuture(e, service);
-        if (interrupted) {
-          Thread.currentThread().interrupt();
-        }
-        return entryFuture;
-      }
-      if (removedEntry == null) {
-        log.log(Level.SEVERE, format("entry %s was already removed during expiration", e.key));
-        if (e.isLinked()) {
-          log.log(Level.SEVERE, format("removing spuriously non-existent entry %s", e.key));
-          e.unlink();
-          unreferencedEntryCount--;
-        } else {
-          log.log(
-              Level.SEVERE,
-              format(
-                  "spuriously non-existent entry %s was somehow unlinked, should not appear again",
-                  e.key));
-        }
-      } else {
-        log.log(
-            Level.SEVERE,
-            "removed entry %s did not match last unreferenced entry, restoring it",
-            e.key);
-        storage.put(e.key, removedEntry);
-      }
-      // possibly delegated, but no removal, if we're interrupted, abort loop
-      if (interrupted || Thread.currentThread().isInterrupted()) {
-        throw new InterruptedException();
-      }
-    }
-    return null;
   }
 
   interface FileContent {
@@ -2499,23 +2675,28 @@ public abstract class CASFileCache implements ContentAddressableStorage {
     }
   }
 
-  protected synchronized boolean referenceIfExists(String key) throws IOException {
+  @SuppressWarnings("PMD.CompareObjectsWithEquals")
+  protected boolean referenceIfExists(String key) throws IOException {
     Entry e = storage.get(key);
     if (e == null) {
       return false;
     }
 
     if (!entryExists(e)) {
-      Entry removedEntry = storage.remove(key);
-      if (removedEntry != null) {
-        unlinkEntry(removedEntry);
-      }
+      // Stale-on-disk recovery runs on the evictor thread so LRU unlink and accounting remain
+      // single-writer. The caller holds no refcount here; if a concurrent acquire wins before the
+      // evictor drains the event, tryEvict's refcount re-check rolls back and a later stale read
+      // will re-enqueue it.
+      evictStaleEntry(e);
       return false;
     }
 
-    if (e.incrementReference()) {
-      unreferencedEntryCount--;
+    int previous = e.tryAcquire();
+    if (previous < 0) {
+      return false;
     }
+    // Do not unlink from the LRU on 0->1; the evictor's sweep observes the bumped refCount
+    // via tryEvict's recheck and skips the entry. The evictor owns LRU mutation.
     return true;
   }
 
@@ -2546,7 +2727,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
       return out;
     } finally {
       if (requiresDischarge.get()) {
-        dischargeAndNotify("put:" + key, blobSizeInBytes);
+        dischargeReservation(blobSizeInBytes);
       }
     }
   }
@@ -2570,74 +2751,12 @@ public abstract class CASFileCache implements ContentAddressableStorage {
   @SuppressWarnings({"ConstantConditions", "ResultOfMethodCallIgnored"})
   protected boolean charge(String key, long blobSizeInBytes, AtomicBoolean requiresDischarge)
       throws IOException, InterruptedException {
-    boolean interrupted = false;
-    Iterable<ListenableFuture<Digest>> expiredDigestsFutures;
-    synchronized (this) {
-      if (referenceIfExists(key)) {
-        return false;
-      }
-      sizeInBytes += estimateSizeOnDisk(blobSizeInBytes, blockSize, /* isHardlink= */ false);
-      requiresDischarge.set(true);
-
-      ImmutableList.Builder<ListenableFuture<Digest>> builder = ImmutableList.builder();
-      try {
-        while (!interrupted && sizeInBytes > maxSizeInBytes) {
-          ListenableFuture<Entry> expiredFuture = expireEntry(blobSizeInBytes, expireService);
-          interrupted = Thread.interrupted();
-          if (expiredFuture != null) {
-            builder.add(
-                transformAsync(
-                    expiredFuture,
-                    (expiredEntry) -> {
-                      String expiredKey = expiredEntry.key;
-                      Digest expiredDigest = entryDigest(expiredKey, expiredEntry.size);
-                      try {
-                        deleteExpiredKey(expiredDigest, expiredKey);
-                      } catch (NoSuchFileException eNoEnt) {
-                        log.log(
-                            Level.SEVERE,
-                            format(
-                                "CASFileCache::putImpl: expired key %s did not exist to delete",
-                                expiredKey),
-                            eNoEnt);
-                      }
-                      FileEntryKey fileEntryKey = parseFileEntryKey(expiredKey, expiredEntry.size);
-                      if (fileEntryKey != null
-                          && storage.containsKey(
-                              getKey(fileEntryKey.digest(), !fileEntryKey.isExecutable()))) {
-                        return immediateFuture(null);
-                      }
-                      expiredKeyCounter.inc();
-                      return immediateFuture(fileEntryKey != null ? fileEntryKey.digest() : null);
-                    },
-                    expireService));
-          }
-        }
-      } catch (InterruptedException e) {
-        // clear interrupted flag
-        Thread.interrupted();
-        interrupted = true;
-      }
-      expiredDigestsFutures = builder.build();
+    if (referenceIfExists(key)) {
+      return false;
     }
-
-    ImmutableSet.Builder<Digest> builder = ImmutableSet.builder();
-    for (ListenableFuture<Digest> expiredDigestFuture : expiredDigestsFutures) {
-      Digest digest = getOrIOException(expiredDigestFuture);
-      if (Thread.interrupted()) {
-        interrupted = true;
-      }
-      if (digest != null) {
-        builder.add(digest);
-      }
-    }
-    Set<Digest> expiredDigests = builder.build();
-    if (!expiredDigests.isEmpty()) {
-      onExpire.accept(expiredDigests);
-    }
-    if (interrupted || Thread.currentThread().isInterrupted()) {
-      throw new InterruptedException();
-    }
+    long diskSize = estimateSizeOnDisk(blobSizeInBytes, blockSize, /* isHardlink= */ false);
+    evictor.charge(diskSize);
+    requiresDischarge.set(true);
     return true;
   }
 
@@ -2716,7 +2835,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
           out.close();
           Files.delete(writePath);
         } finally {
-          dischargeAndNotify(writeKey, blobSizeInBytes);
+          dischargeReservation(blobSizeInBytes);
         }
       }
 
@@ -2760,7 +2879,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
           try {
             Files.delete(writePath);
           } finally {
-            dischargeAndNotify(writeKey, blobSizeInBytes);
+            dischargeReservation(blobSizeInBytes);
           }
           Digest actual = digestUtil.build(hash, size);
           throw new DigestMismatchException(actual, expectedDigest);
@@ -2778,13 +2897,13 @@ public abstract class CASFileCache implements ContentAddressableStorage {
         String fileName = writePath.getFileName().toString();
         Digest actual = digestUtil.build(hash, countingOut.written());
         if (!fileName.equals(getKey(actual, isExecutable) + "." + writeId)) {
-          dischargeAndNotify(writeKey, blobSizeInBytes);
+          dischargeReservation(blobSizeInBytes);
           throw new DigestMismatchException(actual, expectedDigest);
         }
         try {
           setReadOnlyPerms(writePath, isExecutable, fileStore);
         } catch (IOException e) {
-          dischargeAndNotify(writeKey, blobSizeInBytes);
+          dischargeReservation(blobSizeInBytes);
           throw e;
         }
 
@@ -2802,7 +2921,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
         } finally {
           Files.deleteIfExists(writePath);
           if (!inserted) {
-            dischargeAndNotify(writeKey, blobSizeInBytes);
+            dischargeReservation(blobSizeInBytes);
           }
         }
 
@@ -2844,25 +2963,92 @@ public abstract class CASFileCache implements ContentAddressableStorage {
 
   @VisibleForTesting
   public static class Entry {
+    /**
+     * Lifecycle: LIVE -> EVICTING -> EVICTED with the one legal rollback EVICTING -> LIVE (when an
+     * evictor's refcount-recheck observes a resurrecting acquire).
+     */
+    public enum State {
+      LIVE,
+      EVICTING,
+      EVICTED
+    }
+
+    private static final VarHandle REFCOUNT;
+    private static final VarHandle STATE;
+
+    static {
+      try {
+        MethodHandles.Lookup lookup = MethodHandles.lookup();
+        REFCOUNT = lookup.findVarHandle(Entry.class, "refCount", int.class);
+        STATE = lookup.findVarHandle(Entry.class, "state", State.class);
+      } catch (ReflectiveOperationException e) {
+        throw new ExceptionInInitializerError(e);
+      }
+    }
+
     Entry before;
     Entry after;
     final String key;
     final long size;
-    int referenceCount;
-    Deadline existsDeadline;
 
-    private Entry() {
-      key = null;
-      size = -1;
-      referenceCount = -1;
-      existsDeadline = null;
-    }
+    @SuppressWarnings("unused")
+    volatile int refCount;
 
-    public Entry(String key, long size, Deadline existsDeadline) {
+    @SuppressWarnings("unused")
+    volatile State state;
+
+    volatile Deadline existsDeadline;
+
+    private Entry(String key, long size, Deadline existsDeadline, int initialRefCount) {
       this.key = key;
       this.size = size;
-      referenceCount = 1;
+      this.refCount = initialRefCount;
+      this.state = State.LIVE;
       this.existsDeadline = existsDeadline;
+    }
+
+    private Entry() {
+      this(null, -1, null, -1);
+    }
+
+    /**
+     * Runtime constructor: caller holds the initial reference. Use {@link #orphan} for startup-scan
+     * entries that are not yet referenced.
+     */
+    public Entry(String key, long size, Deadline existsDeadline) {
+      this(key, size, existsDeadline, 1);
+    }
+
+    /**
+     * Produces an entry in the unreferenced state with {@code before/after = null} so {@link
+     * #isLinked()} returns false until the caller publishes it via the evictor. Self-linking here
+     * would race the evictor's drain-side guard and corrupt {@code unreferencedCount}.
+     */
+    public static Entry orphan(String key, long size, Deadline existsDeadline) {
+      return new Entry(key, size, existsDeadline, 0);
+    }
+
+    public int refCount() {
+      return (int) REFCOUNT.getVolatile(this);
+    }
+
+    public State state() {
+      return (State) STATE.getVolatile(this);
+    }
+
+    /**
+     * True for the no-arg-constructed dummy returned by {@link CASFileCache#getEntry} when the
+     * cache is not running (STARTING / STOPPED) and the digest is not in {@code storage}. Real
+     * entries never carry a negative refCount — {@link #release} throws on underflow rather than
+     * publishing a transient negative.
+     */
+    public boolean isPlaceholder() {
+      return refCount() < 0;
+    }
+
+    @VisibleForTesting
+    public boolean isEvictable() {
+      return state() == State.LIVE && refCount() == 0;
     }
 
     public boolean isLinked() {
@@ -2883,83 +3069,130 @@ public abstract class CASFileCache implements ContentAddressableStorage {
       after.before = this;
     }
 
-    // return true iff the entry's state is changed from unreferenced to referenced
-    public boolean incrementReference() {
-      if (referenceCount < 0) {
-        throw new IllegalStateException(
-            "entry " + key + " has " + referenceCount + " references and is being incremented...");
+    /**
+     * Atomically increments refCount when the entry is LIVE.
+     *
+     * @return the previous refcount on success; -1 when the entry is no longer LIVE. The evictor's
+     *     sweep observes refCount via tryEvict and skips entries with refCount > 0, so the acquirer
+     *     does not need to proactively unlink.
+     */
+    public int tryAcquire() {
+      if (((State) STATE.getVolatile(this)) != State.LIVE) {
+        return -1;
       }
-      if (referenceCount == 0) {
-        if (!isLinked()) {
-          throw new IllegalStateException(
-              "entry "
-                  + key
-                  + " has a broken link ("
-                  + before
-                  + ", "
-                  + after
-                  + ") and is being incremented");
-        }
-        unlink();
+      int previous = (int) REFCOUNT.getAndAdd(this, 1);
+      if (((State) STATE.getVolatile(this)) != State.LIVE) {
+        REFCOUNT.getAndAdd(this, -1);
+        return -1;
       }
-      return referenceCount++ == 0;
+      return previous;
     }
 
-    // return true iff the entry's state is changed from referenced to unreferenced
-    public boolean decrementReference(Entry header) {
-      if (referenceCount == 0) {
-        throw new IllegalStateException(
-            "entry " + key + " has 0 references and is being decremented...");
+    /**
+     * Atomically decrements refCount; throws IllegalStateException on underflow rather than
+     * publishing a transient negative.
+     *
+     * @return true on the final 1 -> 0 transition (caller must enqueue the entry through {@code
+     *     evictor.offerInsertion} so it lands on the LRU).
+     */
+    public boolean release() {
+      for (; ; ) {
+        int current = (int) REFCOUNT.getVolatile(this);
+        if (current <= 0) {
+          throw new IllegalStateException("entry " + key + " release with refCount=" + current);
+        }
+        if (REFCOUNT.compareAndSet(this, current, current - 1)) {
+          return current == 1;
+        }
       }
-      if (--referenceCount == 0) {
-        addBefore(header);
-        return true;
-      }
-      return false;
     }
 
-    public void recordAccess(Entry header) {
-      if (referenceCount == 0) {
-        if (!isLinked()) {
-          throw new IllegalStateException(
-              "entry "
-                  + key
-                  + " has a broken link ("
-                  + before
-                  + ", "
-                  + after
-                  + ") and is being recorded");
-        }
-        unlink();
-        addBefore(header);
+    /**
+     * CAS state LIVE -> EVICTING and re-check refCount. Returns true if the caller now owns the
+     * eviction; false otherwise (entry resurrected via a concurrent acquire — the state is rolled
+     * back to LIVE in that case).
+     */
+    public boolean tryEvict() {
+      if (!STATE.compareAndSet(this, State.LIVE, State.EVICTING)) {
+        return false;
       }
+      if ((int) REFCOUNT.getVolatile(this) != 0) {
+        // CAS rather than setVolatile so a future EVICTING -> X transition added elsewhere
+        // surfaces as a failed checkState rather than silently overwriting state.
+        // checkState (not assert) so the invariant holds in production where -ea is off.
+        checkState(
+            STATE.compareAndSet(this, State.EVICTING, State.LIVE),
+            "tryEvict rollback observed unexpected state for %s",
+            key);
+        return false;
+      }
+      return true;
+    }
+
+    /** Retryable transition EVICTING -> LIVE after eviction failed before detaching storage. */
+    public void abortEviction() {
+      checkState(
+          STATE.compareAndSet(this, State.EVICTING, State.LIVE),
+          "abortEviction observed unexpected state for %s",
+          key);
+    }
+
+    /** Terminal transition EVICTING -> EVICTED after the file delete has succeeded. */
+    public void completeEviction() {
+      // Mirror tryEvict's rollback CAS: a caller that invokes completeEviction without
+      // first owning EVICTING (e.g., on a LIVE entry) surfaces a checkState failure
+      // rather than silently turning a LIVE entry into EVICTED. checkState (not assert)
+      // so the invariant holds in production where -ea is off.
+      checkState(
+          STATE.compareAndSet(this, State.EVICTING, State.EVICTED),
+          "completeEviction observed unexpected state for %s",
+          key);
     }
   }
 
   private static final class SentinelEntry extends Entry {
     @Override
     public void unlink() {
-      throw new UnsupportedOperationException("sentinal cannot be unlinked");
+      throw new UnsupportedOperationException("sentinel cannot be unlinked");
     }
 
     @Override
     protected void addBefore(Entry existingEntry) {
-      throw new UnsupportedOperationException("sentinal cannot be added");
+      throw new UnsupportedOperationException("sentinel cannot be added");
     }
 
     @Override
-    public boolean incrementReference() {
-      throw new UnsupportedOperationException("sentinal cannot be referenced");
+    public int tryAcquire() {
+      throw new UnsupportedOperationException("sentinel cannot be referenced");
     }
 
     @Override
-    public boolean decrementReference(Entry header) {
-      throw new UnsupportedOperationException("sentinal cannot be referenced");
+    public boolean release() {
+      throw new UnsupportedOperationException("sentinel cannot be referenced");
     }
 
     @Override
-    public void recordAccess(Entry header) {
-      throw new UnsupportedOperationException("sentinal cannot be accessed");
+    public boolean tryEvict() {
+      throw new UnsupportedOperationException("sentinel cannot be evicted");
+    }
+
+    @Override
+    public void completeEviction() {
+      throw new UnsupportedOperationException("sentinel cannot be evicted");
+    }
+
+    @Override
+    public boolean isEvictable() {
+      return false;
+    }
+
+    @Override
+    public boolean isPlaceholder() {
+      // SentinelEntry inherits the no-arg Entry() constructor's refCount=-1, which would
+      // otherwise satisfy the parent predicate. The header sentinel is the LRU anchor, not
+      // the STARTING/STOPPED dummy returned by getEntry(); a future change that exposes
+      // the header through getEntry() must not have it pass isPlaceholder().
+      return false;
     }
   }
 
@@ -2992,34 +3225,64 @@ public abstract class CASFileCache implements ContentAddressableStorage {
         write);
   }
 
-  private void expireEntryFallback(FileEntryKey fileEntryKey) throws IOException {
-    if (delegate != null) {
-      Write write =
+  private boolean expireEntryFallback(FileEntryKey fileEntryKey) {
+    if (delegate == null) {
+      return false;
+    }
+    Write write;
+    try {
+      write =
           delegate.getWrite(
               Compressor.Value.IDENTITY,
               fileEntryKey.digest(),
               UUID.randomUUID(),
               RequestMetadata.getDefaultInstance());
-      if (write != null) {
-        performCopy(write, fileEntryKey.digest(), fileEntryKey.key());
-      }
+    } catch (EntryLimitException e) {
+      log.log(
+          Level.SEVERE,
+          format("error opening delegate write for expired entry %s", fileEntryKey.key()),
+          e);
+      return false;
     }
+    return write != null && performCopy(write, fileEntryKey.digest(), fileEntryKey.key());
   }
 
-  private void performCopy(Write write, Digest digest, String key) throws IOException {
-    try (OutputStream out = write.getOutput(1, MINUTES, () -> {});
-        InputStream in = Files.newInputStream(getPath(digest, key))) {
-      ByteStreams.copy(in, out);
-    } catch (IOException ioEx) {
-      boolean interrupted = causedByInterrupted(ioEx);
-      if (interrupted || !write.isComplete()) {
-        write.reset();
-        log.log(Level.SEVERE, format("error delegating expired entry %s", key), ioEx);
-        if (interrupted) {
-          Thread.currentThread().interrupt();
-        }
-        throw ioEx;
+  /**
+   * Starts the copy and returns whether the upload already reports an interruption. The eviction
+   * loop defers that interruption until local cleanup is complete. The callback logs later upload
+   * failures independently of eviction.
+   */
+  private boolean performCopy(Write write, Digest digest, String key) {
+    // We need to synchronously open the InputStream for streamIntoWriteFuture because
+    // safeStorageRemoval unlinks the file right after this function returns.
+    ListenableFuture<Long> future =
+        WritesHelper.streamIntoWriteFuture(
+            () -> Files.newInputStream(getPath(digest, key)), write, digest, 1, MINUTES);
+    boolean interrupted = false;
+    if (future.isDone()) {
+      try {
+        Futures.getDone(future);
+      } catch (ExecutionException e) {
+        Throwable cause = e.getCause();
+        interrupted =
+            cause instanceof InterruptedException
+                || cause instanceof ClosedByInterruptException
+                || (cause instanceof IOException
+                    && cause.getCause() instanceof InterruptedException);
       }
     }
+    Futures.addCallback(
+        future,
+        new FutureCallback<>() {
+          @Override
+          public void onSuccess(Long committedSize) {}
+
+          @Override
+          public void onFailure(Throwable t) {
+            log.log(Level.SEVERE, format("error delegating expired entry %s", key), t);
+          }
+        },
+        directExecutor());
+    return interrupted;
   }
 }
