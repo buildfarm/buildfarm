@@ -19,6 +19,7 @@ import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 
 import build.bazel.remote.execution.v2.Compressor;
 import build.bazel.remote.execution.v2.RequestMetadata;
+import build.buildfarm.common.EntryLimitException;
 import build.buildfarm.common.Write;
 import build.buildfarm.v1test.Digest;
 import com.google.common.util.concurrent.FutureCallback;
@@ -39,6 +40,12 @@ import java.util.concurrent.TimeUnit;
 /** Utility methods for the instance package. * */
 public final class Utils {
   private Utils() {}
+
+  @FunctionalInterface
+  public interface BlobWrite {
+    Write open(Compressor.Value compressor, Digest digest, UUID uuid, RequestMetadata metadata)
+        throws EntryLimitException;
+  }
 
   public static ByteString getBlob(
       Instance instance,
@@ -85,13 +92,31 @@ public final class Utils {
       long writeDeadlineAfter,
       TimeUnit writeDeadlineAfterUnits,
       RequestMetadata requestMetadata) {
+    return putBlobFuture(
+        instance::getBlobWrite,
+        compressor,
+        digest,
+        data,
+        writeDeadlineAfter,
+        writeDeadlineAfterUnits,
+        requestMetadata);
+  }
+
+  private static ListenableFuture<Digest> putBlobFuture(
+      BlobWrite blobWrite,
+      Compressor.Value compressor,
+      Digest digest,
+      ByteString data,
+      long writeDeadlineAfter,
+      TimeUnit writeDeadlineAfterUnits,
+      RequestMetadata requestMetadata) {
     if (digest.getSize() != data.size()) {
       return immediateFailedFuture(
           invalidDigestSize(digest.getSize(), data.size()).asRuntimeException());
     }
     SettableFuture<Digest> future = SettableFuture.create();
     try {
-      Write write = instance.getBlobWrite(compressor, digest, UUID.randomUUID(), requestMetadata);
+      Write write = blobWrite.open(compressor, digest, UUID.randomUUID(), requestMetadata);
       Futures.addCallback(
           write.getFuture(),
           new FutureCallback<Long>() {
@@ -126,9 +151,28 @@ public final class Utils {
       TimeUnit writeDeadlineAfterUnits,
       RequestMetadata requestMetadata)
       throws IOException, InterruptedException, StatusException {
+    return putBlob(
+        instance::getBlobWrite,
+        compressor,
+        digest,
+        blob,
+        writeDeadlineAfter,
+        writeDeadlineAfterUnits,
+        requestMetadata);
+  }
+
+  public static Digest putBlob(
+      BlobWrite blobWrite,
+      Compressor.Value compressor,
+      Digest digest,
+      ByteString blob,
+      long writeDeadlineAfter,
+      TimeUnit writeDeadlineAfterUnits,
+      RequestMetadata requestMetadata)
+      throws IOException, InterruptedException, StatusException {
     try {
       return putBlobFuture(
-              instance,
+              blobWrite,
               compressor,
               digest,
               blob,

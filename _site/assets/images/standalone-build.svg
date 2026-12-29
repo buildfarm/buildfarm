@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 488" role="img" aria-labelledby="title description">
+  <title id="title">How Bazel builds hello with the Buildfarm Worker</title>
+  <desc id="description">Bazel analyzes the target locally, uploads missing inputs, and requests a compile followed by a link. The Buildfarm Worker checks the Action Cache for each action. On a miss it runs the command, stores output bytes in CAS, and records the result in the Action Cache. The CAS cylinder shows example digests mapped to the bytes of hello.cc, hello.o, and hello. Bazel downloads hello from CAS.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 Z" fill="#344966"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: system-ui, sans-serif; fill: #14283f; }
+    .title { font-size: 19px; font-weight: 700; }
+    .label { font-size: 15px; font-weight: 600; }
+    .detail { font-size: 13px; }
+    .digest { font-family: monospace; font-size: 13px; }
+    .arrow { fill: none; stroke: #344966; stroke-width: 2; marker-end: url(#arrow); }
+    .data { fill: none; stroke: #344966; stroke-width: 2; stroke-dasharray: 4 3; marker-start: url(#arrow); marker-end: url(#arrow); }
+  </style>
+  <rect x="18" y="18" width="175" height="452" rx="8" fill="#e9f2fa"/>
+  <rect x="392" y="18" width="350" height="452" rx="8" fill="#eff5ee"/>
+
+  <text x="33" y="48" class="title">Bazel client</text>
+  <text x="407" y="48" class="title">Buildfarm Worker</text>
+  <text x="33" y="79" class="label">Analyze :hello</text>
+  <text x="33" y="100" class="detail">Plan compile and link</text>
+
+  <text x="291" y="104" text-anchor="middle" class="detail">Upload missing inputs</text>
+  <path class="arrow" d="M 193 113 H 392"/>
+  <text x="291" y="155" text-anchor="middle" class="detail">Request compile</text>
+  <path class="arrow" d="M 193 164 H 414"/>
+  <text x="291" y="243" text-anchor="middle" class="detail">Request link after compile</text>
+  <path class="arrow" d="M 193 252 H 414"/>
+
+  <text x="407" y="80" class="label">Action Cache</text>
+  <text x="407" y="101" class="detail">Look up each action; record its result on a miss.</text>
+
+  <rect x="414" y="141" width="301" height="46" rx="5" fill="#fff" stroke="#89a28a"/>
+  <text x="429" y="161" class="label">Compile action</text>
+  <text x="429" y="178" class="detail">hello.cc → hello.o</text>
+  <path class="arrow" d="M 564 187 V 229"/>
+  <text x="576" y="211" class="detail">object file via CAS</text>
+  <rect x="414" y="229" width="301" height="46" rx="5" fill="#fff" stroke="#89a28a"/>
+  <text x="429" y="249" class="label">Link action</text>
+  <text x="429" y="266" class="detail">hello.o → hello</text>
+  <path class="data" d="M 564 280 V 307"/>
+
+  <path d="M 414 325 V 438 C 414 461 715 461 715 438 V 325 Z" fill="#fff" stroke="#89a28a"/>
+  <ellipse cx="564.5" cy="325" rx="150.5" ry="15" fill="#dcebdc" stroke="#89a28a"/>
+  <text x="564" y="330" text-anchor="middle" class="label">CAS</text>
+
+  <path d="M 438 368 H 691 M 438 390 H 691 M 438 412 H 691 M 576 348 V 434" fill="none" stroke="#bac9db"/>
+  <text x="448" y="362" class="label">Example digest</text>
+  <text x="587" y="362" class="label">Blob bytes</text>
+  <text x="448" y="383" class="digest">a29c7b…</text>
+  <text x="587" y="383" class="detail">hello.cc</text>
+  <text x="448" y="405" class="digest">0d548e…</text>
+  <text x="587" y="405" class="detail">hello.o</text>
+  <text x="448" y="427" class="digest">f381aa…</text>
+  <text x="587" y="427" class="detail">hello</text>
+
+  <text x="291" y="415" text-anchor="middle" class="detail">Download hello</text>
+  <path class="arrow" d="M 414 424 H 193"/>
+  <text x="33" y="445" class="label">bazel-bin/hello</text>
+</svg>

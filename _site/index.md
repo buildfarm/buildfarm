@@ -6,13 +6,13 @@ description: "Buildfarm"
 permalink: /
 ---
 
-![Buildfarm]({{site.url}}{{site.baseurl}}/assets/images/buildfarm-logo.png){:style="height: 200px;"}
+![Buildfarm]({{ '/assets/images/buildfarm-logo.png' | relative_url }}){:style="height: 200px;"}
 {: .fs-9 }
 
 Remote Caching and Execution Service
 {: .fs-6 .fw-300 }
 
-[Get started now](https://buildfarm.github.io/buildfarm/docs/quick_start/){: .btn .btn-primary .fs-5 .mb-4 .mb-md-0 .mr-2 } [View it on GitHub](https://github.com/buildfarm/buildfarm){: .btn .fs-5 .mb-4 .mb-md-0 }
+[Get started now]({% link docs/quick_start.md %}){: .btn .btn-primary .fs-5 .mb-4 .mb-md-0 .mr-2 } [View it on GitHub](https://github.com/buildfarm/buildfarm){: .btn .fs-5 .mb-4 .mb-md-0 }
 
 ---
 

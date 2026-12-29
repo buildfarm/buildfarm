@@ -52,6 +52,7 @@ import build.bazel.remote.execution.v2.ResultsCachePolicy;
 import build.bazel.remote.execution.v2.SymlinkNode;
 import build.bazel.remote.execution.v2.Tree;
 import build.buildfarm.ac.ActionCache;
+import build.buildfarm.cas.BlobSplitter;
 import build.buildfarm.cas.ContentAddressableStorage;
 import build.buildfarm.cas.FastCDCChunker;
 import build.buildfarm.cas.RepMaxCDCChunker;
@@ -1003,6 +1004,10 @@ public class NodeInstanceTest {
             .build();
     when(actionCache.get(actionKey)).thenReturn(immediateFuture(actionResult));
 
+    when(contentAddressableStorage.findMissingBlobs(
+            any(Iterable.class), eq(treeDigest.getDigestFunction()), eq(requestMetadata)))
+        .thenReturn(immediateFuture(ImmutableList.of()));
+
     // invocation
     assertThat(instance.getActionResult(actionKey, requestMetadata).get()).isEqualTo(actionResult);
 
@@ -1018,7 +1023,10 @@ public class NodeInstanceTest {
             any(ServerCallStreamObserver.class),
             eq(requestMetadata));
     verify(contentAddressableStorage, times(1))
-        .findMissingBlobs(findMissingBlobsCaptor.capture(), eq(treeDigest.getDigestFunction()));
+        .findMissingBlobs(
+            findMissingBlobsCaptor.capture(),
+            eq(treeDigest.getDigestFunction()),
+            eq(requestMetadata));
     assertThat(findMissingBlobsCaptor.getValue())
         .containsAtLeast(fileDigest, childFileDigest, otherFileDigest);
   }
@@ -1203,13 +1211,13 @@ public class NodeInstanceTest {
     NodeInstance instance = new DummyServerInstance();
 
     assertThat(
-            instance.createBlobChunker(
+            BlobSplitter.createChunker(
                 build.bazel.remote.execution.v2.ChunkingFunction.Value.REP_MAX_CDC,
                 DIGEST_UTIL,
                 ByteString.EMPTY.newInput()))
         .isInstanceOf(RepMaxCDCChunker.class);
     assertThat(
-            instance.createBlobChunker(
+            BlobSplitter.createChunker(
                 build.bazel.remote.execution.v2.ChunkingFunction.Value.FAST_CDC_2020,
                 DIGEST_UTIL,
                 ByteString.EMPTY.newInput()))

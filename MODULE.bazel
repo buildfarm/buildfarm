@@ -52,6 +52,7 @@ bazel_dep(name = "rules_jvm_external", version = "7.2")
 bazel_dep(name = "rules_license", version = "1.0.0")
 bazel_dep(name = "rules_oci", version = "2.3.5")
 bazel_dep(name = "rules_pkg", version = "1.3.0")
+bazel_dep(name = "rules_shell", version = "0.6.1")
 
 # Test dependencies
 bazel_dep(

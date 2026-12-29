@@ -161,11 +161,26 @@ public final class BuildfarmConfigs {
   public static BuildfarmConfigs loadWorkerConfigs(String[] args) throws ConfigurationException {
     OptionsParser parser = getOptionsParser(ShardWorkerOptions.class, args);
     ShardWorkerOptions options = parser.getOptions(ShardWorkerOptions.class);
+    String defaultConfig = System.getProperty("buildfarm.worker.defaultConfig", "");
+    boolean useDefaultConfig =
+        !defaultConfig.isEmpty()
+            && Strings.isNullOrEmpty(System.getenv("CONFIG_PATH"))
+            && parser.getResidue().isEmpty();
     try {
-      buildfarmConfigs = loadConfigs(getConfigurationPath(parser));
+      buildfarmConfigs =
+          loadConfigs(useDefaultConfig ? Path.of(defaultConfig) : getConfigurationPath(parser));
     } catch (IOException e) {
       log.severe("Could not parse yml configuration file." + e);
       throw new RuntimeException(e);
+    }
+    if (useDefaultConfig) {
+      String home = System.getenv("HOME");
+      if (Strings.isNullOrEmpty(home)) {
+        home = System.getProperty("user.home");
+      }
+      buildfarmConfigs
+          .getWorker()
+          .setRoot(Path.of(home, ".local", "state", "buildfarm").toString());
     }
     if (!Strings.isNullOrEmpty(options.publicName)) {
       buildfarmConfigs.getWorker().setPublicName(options.publicName);

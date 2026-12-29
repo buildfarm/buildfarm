@@ -19,9 +19,22 @@ Buildfarm combines a distributed content-addressable store (CAS), action cache, 
 
 ## Get started
 
-Follow the [Quick Start guide][quick-start] to run a local Redis-backed Buildfarm server and worker, configure Bazel for remote caching or execution, and verify the result. It is the maintained source for local setup instructions.
+Follow the [Quick Start guide][quick-start] to run a standalone worker, configure Bazel for remote caching or execution, and verify cache hits after a restart. To run the server and worker as separate processes, use the [single-machine Redis guide][single-machine-redis].
 
 For deployment design and operations, see the [configuration reference][configuration], [architecture guides][architecture], [worker execution environment guide][worker-environment], and [observability documentation][observability].
+
+### Standalone worker
+
+For a single-machine remote execution endpoint, build and start the worker with the filesystem backplane:
+
+```sh
+bazel build //src:buildfarm-worker
+bazel-bin/src/buildfarm-worker
+```
+
+The executable includes its Java runtime and default config and can be copied out of `bazel-bin` without its runfiles. Point Bazel at it with `--remote_executor=grpc://localhost:8981`. Actions still need their toolchain available in the execution environment. See the [configuration reference][configuration] to customize the worker.
+
+The default state directory is `~/.local/state/buildfarm`; use `--root` to change it. Keep that directory across restarts to retain cached action results and blobs.
 
 ## Remote APIs compatibility
 
@@ -78,6 +91,12 @@ Third-party JVM dependencies are managed with [`rules_jvm_external`][rules-jvm-e
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
 
+### Preview the documentation site
+
+From the repository root, run `bazel run //:docs-preview` with Docker running. This starts Jekyll in a container and serves the current checkout's `_site` directory at [http://localhost:4001/buildfarm/](http://localhost:4001/buildfarm/), using the same `/buildfarm` path as GitHub Pages. Jekyll rebuilds when you edit the docs; refresh the browser to see the changes.
+
+The preview listens on all interfaces. If you are browsing from another machine, replace `localhost` with the preview host's name or IP address. To choose another port, run `bazel run //:docs-preview -- 4002`. Press Ctrl-C in the terminal running the preview to stop it.
+
 [bazel-remote]: https://bazel.build/remote/caching
 [architecture]: https://buildfarm.github.io/buildfarm/docs/architecture/architecture/
 [capabilities]: https://github.com/bazelbuild/remote-apis/blob/main/build/bazel/remote/execution/v2/remote_execution.proto#L514
@@ -86,6 +105,7 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
 [issues]: https://github.com/buildfarm/buildfarm/issues
 [observability]: https://buildfarm.github.io/buildfarm/docs/execution/observability/
 [quick-start]: https://buildfarm.github.io/buildfarm/docs/quick_start/
+[single-machine-redis]: https://buildfarm.github.io/buildfarm/docs/single_machine_redis/
 [remote-apis]: https://github.com/bazelbuild/remote-apis
 [remote-apis-pin]: https://github.com/bazelbuild/remote-apis/tree/6def1c5d27a527c400875c24ae8b1a160145d7e1
 [rules-jvm-external]: https://github.com/bazel-contrib/rules_jvm_external

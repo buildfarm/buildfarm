@@ -14,6 +14,9 @@
 
 package build.buildfarm.backplane;
 
+import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
+import static com.google.common.util.concurrent.Futures.immediateFuture;
+
 import build.bazel.remote.execution.v2.ActionResult;
 import build.bazel.remote.execution.v2.ExecutionStage;
 import build.bazel.remote.execution.v2.Platform;
@@ -272,6 +275,22 @@ public interface Backplane {
 
   /** Register a watcher for an operation */
   ListenableFuture<Void> watchExecution(String executionName, Watcher watcher);
+
+  /** Deliver the initial operation and watch subsequent updates until it completes. */
+  default ListenableFuture<Void> watchExecution(Operation execution, Watcher watcher) {
+    try {
+      watcher.observe(execution);
+      return execution.getDone()
+          ? immediateFuture(null)
+          : watchExecution(execution.getName(), watcher);
+    } catch (RuntimeException e) {
+      return immediateFailedFuture(e);
+    }
+  }
+
+  default boolean supportsExecutionPriority() {
+    return true;
+  }
 
   /** Page all dispatched operations */
   ScanResult<DispatchedOperation> scanDispatchedOperations(String cursor, int count)

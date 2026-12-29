@@ -16,7 +16,7 @@ package build.buildfarm.worker.shard;
 
 import static build.buildfarm.cas.ContentAddressableStorages.createGrpcCAS;
 import static build.buildfarm.common.Claim.Stage.REPORT_RESULT_STAGE;
-import static build.buildfarm.common.config.Backplane.BACKPLANE_TYPE.SHARD;
+import static build.buildfarm.common.config.Backplane.BACKPLANE_TYPE.FILESYSTEM;
 import static build.buildfarm.common.grpc.Channels.createChannel;
 import static build.buildfarm.common.io.Utils.formatIOError;
 import static build.buildfarm.common.io.Utils.getUser;
@@ -25,6 +25,7 @@ import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static com.google.common.util.concurrent.MoreExecutors.listeningDecorator;
 import static java.util.concurrent.Executors.newSingleThreadExecutor;
+import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static java.util.logging.Level.INFO;
@@ -68,17 +69,21 @@ import build.buildfarm.common.grpc.TracingMetadataUtils.ServerHeadersInterceptor
 import build.buildfarm.common.services.ByteStreamService;
 import build.buildfarm.common.services.ContentAddressableStorageService;
 import build.buildfarm.fs.ac.FileSystemActionCache;
+import build.buildfarm.fs.backplane.FileSystemBackplane;
 import build.buildfarm.instance.Instance;
 import build.buildfarm.instance.stub.StubInstance;
 import build.buildfarm.metrics.prometheus.PrometheusPublisher;
 import build.buildfarm.server.services.ActionCacheService;
 import build.buildfarm.server.services.CapabilitiesService;
+import build.buildfarm.server.services.ExecutionService;
+import build.buildfarm.server.services.OperationsService;
 import build.buildfarm.shard.RemoteInputStreamFactory;
 import build.buildfarm.shard.WorkerStubs;
 import build.buildfarm.shard.ac.ShardActionCache;
 import build.buildfarm.shard.ac.WorkerShardActionCache;
 import build.buildfarm.shard.backplane.RedisShardBackplane;
 import build.buildfarm.shard.codec.ShardCodec;
+import build.buildfarm.shard.instance.ServerInstance;
 import build.buildfarm.stub.ac.StubActionCache;
 import build.buildfarm.v1test.Digest;
 import build.buildfarm.v1test.PipelineChange;
@@ -129,6 +134,7 @@ import io.grpc.ServerBuilder;
 import io.grpc.Status;
 import io.grpc.Status.Code;
 import io.grpc.health.v1.HealthCheckResponse.ServingStatus;
+import io.grpc.netty.NettyServerBuilder;
 import io.grpc.protobuf.services.HealthStatusManager;
 import io.grpc.protobuf.services.ProtoReflectionServiceV1;
 import io.grpc.services.AdminInterface;
@@ -147,8 +153,10 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.nio.file.FileSystem;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.UserPrincipal;
@@ -159,8 +167,10 @@ import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -239,6 +249,8 @@ public final class Worker extends LoggingMain {
   private boolean startWritable = true;
   private SdkTracerProvider oTelSdkTracerProvider;
   private final PrometheusPublisher prometheusPublisher = new PrometheusPublisher();
+  private ServerInstance localScheduler;
+  private ScheduledExecutorService keepaliveScheduler;
 
   /**
    * The method will prepare the worker for graceful shutdown when the worker is ready. Note on
@@ -246,6 +258,10 @@ public final class Worker extends LoggingMain {
    * longer available and is not logging messages.
    */
   public void prepareWorkerForGracefulShutdown() {
+    Pipeline currentPipeline = pipeline;
+    if (currentPipeline == null || context == null) {
+      return;
+    }
     if (configs.getWorker().getGracefulShutdownSeconds() == 0) {
       log.info(
           "Graceful Shutdown is not enabled. Worker is shutting down without finishing executions"
@@ -259,12 +275,12 @@ public final class Worker extends LoggingMain {
       int timeWaited = 0;
       int timeOut = configs.getWorker().getGracefulShutdownSeconds();
       try {
-        if (pipeline.isEmpty()) {
+        if (currentPipeline.isEmpty()) {
           log.info("Graceful Shutdown - no work in the pipeline.");
         } else {
           log.info("Graceful Shutdown - waiting for executions to finish.");
         }
-        while (!pipeline.isEmpty() && timeWaited < timeOut) {
+        while (!currentPipeline.isEmpty() && timeWaited < timeOut) {
           SECONDS.sleep(scanRate);
           timeWaited += scanRate;
           log.info(
@@ -279,7 +295,7 @@ public final class Worker extends LoggingMain {
             String.format(
                 "Graceful Shutdown - It took the worker %d seconds to %s",
                 timeWaited,
-                pipeline.isEmpty()
+                currentPipeline.isEmpty()
                     ? "finish all actions"
                     : "gracefully shutdown but still cannot finish all actions"));
       }
@@ -314,10 +330,18 @@ public final class Worker extends LoggingMain {
         .addService(healthStatusManager.getHealthService())
         .addService(new CapabilitiesService(instance))
         .addService(new ContentAddressableStorageService(instance))
-        .addService(new ActionCacheService(instance, /* isWritable= */ true))
+        .addService(
+            new ActionCacheService(
+                instance, localScheduler == null || !configs.getServer().isActionCacheReadOnly()))
         .addService(new ByteStreamService(instance))
         .addService(new WorkerControl(this))
         .addService(ProtoReflectionServiceV1.newInstance());
+    if (localScheduler != null) {
+      keepaliveScheduler = newSingleThreadScheduledExecutor();
+      serverBuilder
+          .addService(new ExecutionService(localScheduler, keepaliveScheduler))
+          .addService(new OperationsService(localScheduler));
+    }
     if (configs.getWorker().isGrpcChannelz()) {
       serverBuilder.addServices(AdminInterface.getStandardServices());
     }
@@ -813,32 +837,72 @@ public final class Worker extends LoggingMain {
     }
   }
 
+  private @Nullable Path startBackplane(String identifier)
+      throws ConfigurationException, IOException {
+    switch (configs.getBackplane().getType()) {
+      case SHARD:
+        workerStubs =
+            WorkerStubs.create(
+                Duration.newBuilder().setSeconds(configs.getServer().getGrpcTimeout()).build());
+        backplane =
+            new RedisShardBackplane(
+                identifier,
+                /* subscribeToBackplane= */ true,
+                /* runFailsafeOperation= */ false,
+                this::stripOperation,
+                ShardCodec.DEFAULT_CODEC);
+        backplane.start(configs.getWorker().getPublicName(), workerStubs::invalidate);
+        return null;
+      case FILESYSTEM:
+        if (!configs.getWorker().getCapabilities().isCas()
+            || !configs.getWorker().getCapabilities().isExecution()
+            || !configs.getWorker().getOpenTelemetryURL().isEmpty()
+            || configs.getWorker().getStorages().size() != 1
+            || configs.getWorker().getStorages().getFirst().getType() != Cas.TYPE.FILESYSTEM
+            || configs.getWorker().getStorages().getFirst().isSkipLoad()
+            || configs.getWorker().getAcs().size() != 1
+            || configs.getWorker().getAcs().getFirst().getType() != AC.TYPE.BACKPLANE) {
+          throw new ConfigurationException(
+              "FILESYSTEM backplane requires CAS and execution, one FILESYSTEM CAS with loading"
+                  + " enabled, one BACKPLANE action cache, and no OTLP endpoint");
+        }
+        root = root.toRealPath();
+        Path backplaneRoot = root.resolve(configs.getBackplane().getValidRoot()).normalize();
+        Path casRoot = configs.getWorker().getStorages().getFirst().getValidPath(root).normalize();
+        if (backplaneRoot.startsWith(casRoot)
+            || casRoot.startsWith(backplaneRoot)
+            || root.startsWith(backplaneRoot)
+            || (backplaneRoot.startsWith(root) && !backplaneRoot.getParent().equals(root))) {
+          throw new ConfigurationException(
+              "Backplane root must be a separate directory, directly under or outside worker root");
+        }
+        backplane =
+            new FileSystemBackplane(
+                backplaneRoot, configs.getBackplane(), configs.getServer().getMaxRequeueAttempts());
+        backplane.start(configs.getWorker().getPublicName(), name -> {});
+        return backplaneRoot;
+      default:
+        throw new IllegalArgumentException("Shard Backplane not set in config");
+    }
+  }
+
   public void start() throws ConfigurationException, InterruptedException, IOException {
     released.set(false);
     String session = UUID.randomUUID().toString();
-    ServerBuilder<?> serverBuilder = ServerBuilder.forPort(configs.getWorker().getPort());
+    int port = configs.getWorker().getPort();
+    String bindAddress = configs.getWorker().getBindAddress();
+    ServerBuilder<?> serverBuilder =
+        Strings.isNullOrEmpty(bindAddress)
+            ? ServerBuilder.forPort(port)
+            : NettyServerBuilder.forAddress(new InetSocketAddress(bindAddress, port));
     String identifier = "buildfarm-worker-" + configs.getWorker().getPublicName() + "-" + session;
     root = configs.getWorker().getValidRoot();
     if (configs.getWorker().getPublicName().isEmpty()) {
       throw new ConfigurationException("worker's public name should not be empty");
     }
 
-    workerStubs =
-        WorkerStubs.create(
-            Duration.newBuilder().setSeconds(configs.getServer().getGrpcTimeout()).build());
-
-    if (SHARD.equals(configs.getBackplane().getType())) {
-      backplane =
-          new RedisShardBackplane(
-              identifier,
-              /* subscribeToBackplane= */ true,
-              /* runFailsafeOperation= */ false,
-              this::stripOperation,
-              ShardCodec.DEFAULT_CODEC);
-      backplane.start(configs.getWorker().getPublicName(), workerStubs::invalidate);
-    } else {
-      throw new IllegalArgumentException("Shard Backplane not set in config");
-    }
+    Path backplaneRoot = startBackplane(identifier);
+    boolean standalone = backplaneRoot != null;
 
     ExecutorService removeDirectoryService = BuildfarmExecutors.getRemoveDirectoryPool();
     ExecutorService accessRecorder = newSingleThreadExecutor();
@@ -1086,12 +1150,16 @@ public final class Worker extends LoggingMain {
     /** end tie up section */
     Random rand = new Random();
     InputStreamFactory remoteInputStreamFactory =
-        new RemoteInputStreamFactory(
-            configs.getWorker().getPublicName(),
-            backplane,
-            rand,
-            workerStubs,
-            (worker, t, context) -> {});
+        standalone
+            ? (compressor, digest, offset) -> {
+              throw new NoSuchFileException(DigestUtil.toString(digest));
+            }
+            : new RemoteInputStreamFactory(
+                configs.getWorker().getPublicName(),
+                backplane,
+                rand,
+                workerStubs,
+                (worker, t, context) -> {});
     if (configs.getWorker().isCompressedBlobTransfer()) {
       remoteInputStreamFactory =
           zstdDecompressingInputStreamFactory(remoteInputStreamFactory, zstdBufferPool);
@@ -1123,6 +1191,15 @@ public final class Worker extends LoggingMain {
 
     instance =
         new WorkerInstance(configs.getWorker().getPublicName(), backplane, storage, actionCache);
+    if (standalone) {
+      localScheduler =
+          ServerInstance.forLocalWorker(
+              configs.getServer().getName(),
+              backplane,
+              storage,
+              actionCache,
+              this::initiateShutdown);
+    }
 
     // Create the appropriate writer for the context
     CasWriter writer;
@@ -1209,7 +1286,8 @@ public final class Worker extends LoggingMain {
             executeActionStage,
             reportResultStage,
             completeStage);
-    server = createServer(serverBuilder, instance, workerProfileService);
+    server =
+        createServer(serverBuilder, standalone ? localScheduler : instance, workerProfileService);
 
     removeWorker(configs.getWorker().getPublicName());
 
@@ -1221,10 +1299,20 @@ public final class Worker extends LoggingMain {
     ListenableFuture<Void> fileSystemStarted =
         execFileSystem.start(
             (digests) -> addBlobsLocation(digests, configs.getWorker().getPublicName()),
-            permittedRootEntries::contains,
+            name ->
+                permittedRootEntries.contains(name)
+                    || (standalone && root.resolve(name).equals(backplaneRoot)),
             skipLoad,
             startWritable);
 
+    if (standalone) {
+      try {
+        fileSystemStarted.get();
+      } catch (ExecutionException e) {
+        throw new IOException("Could not initialize standalone CAS", e.getCause());
+      }
+      localScheduler.start(configs.getWorker().getPublicName());
+    }
     server.start();
     Futures.addCallback(
         fileSystemStarted,
@@ -1243,7 +1331,16 @@ public final class Worker extends LoggingMain {
           }
         },
         directExecutor());
-    startFailsafeRegistration(storage::isReadOnly);
+    if (standalone) {
+      backplane.addWorker(
+          ShardWorker.newBuilder()
+              .setEndpoint(configs.getWorker().getPublicName())
+              .setWorkerType(configs.getWorker().getWorkerType())
+              .setFirstRegisteredAt(loadWorkerStartTimeInMillis())
+              .build());
+    } else {
+      startFailsafeRegistration(storage::isReadOnly);
+    }
 
     pipeline.start();
     healthCheckMetric.labels("start").inc();
@@ -1349,6 +1446,16 @@ public final class Worker extends LoggingMain {
         interrupted = true;
       }
     }
+    if (keepaliveScheduler != null) {
+      keepaliveScheduler.shutdownNow();
+    }
+    if (localScheduler != null) {
+      try {
+        localScheduler.stop();
+      } catch (InterruptedException e) {
+        interrupted = true;
+      }
+    }
     healthStatusManager.setStatus(
         HealthStatusManager.SERVICE_NAME_ALL_SERVICES, ServingStatus.NOT_SERVING);
     healthCheckMetric.labels("stop").inc();
@@ -1417,10 +1524,16 @@ public final class Worker extends LoggingMain {
       worker.awaitTermination();
     } catch (IOException e) {
       log.severe(formatIOError(e));
+      if (configs.getBackplane().getType() == FILESYSTEM) {
+        throw e;
+      }
     } catch (InterruptedException e) {
       log.log(Level.WARNING, "interrupted", e);
     } catch (Exception e) {
       log.log(Level.SEVERE, "Error running application", e);
+      if (configs.getBackplane().getType() == FILESYSTEM) {
+        throw e;
+      }
     } finally {
       worker.stop();
     }
