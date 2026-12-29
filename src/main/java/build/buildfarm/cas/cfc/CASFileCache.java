@@ -42,7 +42,6 @@ import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.SECONDS;
 
-import build.bazel.remote.execution.v2.BatchReadBlobsResponse.Response;
 import build.bazel.remote.execution.v2.Compressor;
 import build.bazel.remote.execution.v2.DigestFunction;
 import build.bazel.remote.execution.v2.Directory;
@@ -93,6 +92,7 @@ import com.google.gson.Gson;
 import com.google.protobuf.ByteString;
 import io.grpc.Context;
 import io.grpc.Deadline;
+import io.grpc.Status;
 import io.grpc.StatusException;
 import io.grpc.StatusRuntimeException;
 import io.grpc.stub.ServerCallStreamObserver;
@@ -572,13 +572,6 @@ public abstract class CASFileCache implements ContentAddressableStorage {
         || CasFallbackDelegate.contains(delegate, digest, result);
   }
 
-  @Override
-  public ListenableFuture<List<Response>> getAllFuture(
-      Iterable<build.bazel.remote.execution.v2.Digest> digests,
-      DigestFunction.Value digestFunction) {
-    throw new UnsupportedOperationException();
-  }
-
   protected InputStream newTransparentInput(Compressor.Value compressor, Digest digest, long offset)
       throws IOException {
     try {
@@ -735,6 +728,9 @@ public abstract class CASFileCache implements ContentAddressableStorage {
       } else {
         in = newInput(compressor, digest, offset);
       }
+    } catch (NoSuchFileException e) {
+      blobObserver.onError(Status.NOT_FOUND.withCause(e).asException());
+      return;
     } catch (IOException e) {
       blobObserver.onError(e);
       return;

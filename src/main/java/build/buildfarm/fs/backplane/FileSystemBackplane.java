@@ -660,6 +660,19 @@ public final class FileSystemBackplane implements Backplane {
         .build();
   }
 
+  @Override
+  public ListenableFuture<Void> watchExecution(Operation execution, Watcher watcher) {
+    // Register the watcher and read the current snapshot together so updates cannot be missed.
+    return execution.getDone()
+        ? Backplane.super.watchExecution(execution, watcher)
+        : watchExecution(execution.getName(), watcher);
+  }
+
+  @Override
+  public boolean supportsExecutionPriority() {
+    return false;
+  }
+
   /** Register a watcher for an operation */
   @Override
   public synchronized ListenableFuture<Void> watchExecution(String executionName, Watcher watcher) {

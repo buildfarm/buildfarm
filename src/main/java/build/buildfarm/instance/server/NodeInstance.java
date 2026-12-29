@@ -22,7 +22,6 @@ import static build.buildfarm.common.Errors.VIOLATION_TYPE_MISSING;
 import static build.buildfarm.common.Trees.enumerateTreeFileDigests;
 import static build.buildfarm.instance.Utils.putBlob;
 import static com.google.common.base.Preconditions.checkNotNull;
-import static com.google.common.base.Throwables.propagateIfInstanceOf;
 import static com.google.common.net.HttpHeaders.AUTHORIZATION;
 import static com.google.common.util.concurrent.Futures.catchingAsync;
 import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
@@ -65,11 +64,10 @@ import build.bazel.remote.execution.v2.ServerCapabilities;
 import build.bazel.remote.execution.v2.SymlinkAbsolutePathStrategy;
 import build.bazel.remote.execution.v2.SymlinkNode;
 import build.buildfarm.ac.ActionCache;
+import build.buildfarm.cas.BlobReads;
 import build.buildfarm.cas.ContentAddressableStorage;
 import build.buildfarm.cas.ContentAddressableStorage.Blob;
 import build.buildfarm.cas.DigestMismatchException;
-import build.buildfarm.cas.FastCDCChunker;
-import build.buildfarm.cas.RepMaxCDCChunker;
 import build.buildfarm.common.CasIndexResults;
 import build.buildfarm.common.DigestUtil;
 import build.buildfarm.common.DigestUtil.ActionKey;
@@ -140,7 +138,6 @@ import java.nio.file.Path;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -438,7 +435,8 @@ public abstract class NodeInstance extends InstanceBase {
       TimeUnit deadlineAfterUnits,
       RequestMetadata requestMetadata)
       throws IOException {
-    return contentAddressableStorage.newInput(compressor, digest, offset);
+    return contentAddressableStorage.newInput(
+        compressor, digest, offset, deadlineAfter, deadlineAfterUnits, requestMetadata);
   }
 
   @Override
@@ -494,62 +492,8 @@ public abstract class NodeInstance extends InstanceBase {
 
   protected ListenableFuture<ByteString> getBlobFuture(
       Compressor.Value compressor, Digest blobDigest, long count, RequestMetadata requestMetadata) {
-    SettableFuture<ByteString> future = SettableFuture.create();
-    getBlob(
-        compressor,
-        blobDigest,
-        /* offset= */ 0,
-        count,
-        new ServerCallStreamObserver<ByteString>() {
-          ByteString content = ByteString.EMPTY;
-
-          @Override
-          public boolean isCancelled() {
-            return false;
-          }
-
-          @Override
-          public void setCompression(String compression) {}
-
-          @Override
-          public void setOnCancelHandler(Runnable onCancelHandler) {}
-
-          @Override
-          public void disableAutoInboundFlowControl() {}
-
-          @Override
-          public boolean isReady() {
-            return true;
-          }
-
-          @Override
-          public void request(int count) {}
-
-          @Override
-          public void setMessageCompression(boolean enable) {}
-
-          @Override
-          public void setOnReadyHandler(Runnable onReadyHandler) {
-            onReadyHandler.run();
-          }
-
-          @Override
-          public void onNext(ByteString chunk) {
-            content = content.concat(chunk);
-          }
-
-          @Override
-          public void onCompleted() {
-            future.set(content);
-          }
-
-          @Override
-          public void onError(Throwable t) {
-            future.setException(t);
-          }
-        },
-        requestMetadata);
-    return future;
+    return BlobReads.fromStream(
+        observer -> getBlob(compressor, blobDigest, 0, count, observer, requestMetadata));
   }
 
   @Override
@@ -627,17 +571,7 @@ public abstract class NodeInstance extends InstanceBase {
       Iterable<build.bazel.remote.execution.v2.Digest> digests,
       DigestFunction.Value digestFunction,
       RequestMetadata requestMetadata) {
-    Thread findingThread = Thread.currentThread();
-    Context.CancellationListener cancellationListener = (context) -> findingThread.interrupt();
-    Context.current().addListener(cancellationListener, directExecutor());
-    try {
-      ListenableFuture<Iterable<build.bazel.remote.execution.v2.Digest>> future =
-          immediateFuture(contentAddressableStorage.findMissingBlobs(digests, digestFunction));
-      Context.current().removeListener(cancellationListener);
-      return future;
-    } catch (InterruptedException e) {
-      return immediateFailedFuture(e);
-    }
+    return contentAddressableStorage.findMissingBlobs(digests, digestFunction, requestMetadata);
   }
 
   protected abstract int getTreeDefaultPageSize();
@@ -1953,77 +1887,13 @@ public abstract class NodeInstance extends InstanceBase {
         .build();
   }
 
-  @VisibleForTesting
-  Iterator<Blob> createBlobChunker(
-      ChunkingFunction.Value chunkingFunction, DigestUtil digestUtil, InputStream in) {
-    if (chunkingFunction == ChunkingFunction.Value.FAST_CDC_2020) {
-      return new FastCDCChunker(
-          digestUtil,
-          in,
-          configs.getServer().getFastCdc2020AvgChunkSizeBytes(),
-          configs.getServer().getFastCdc2020Normalization());
-    }
-    if (chunkingFunction == ChunkingFunction.Value.REP_MAX_CDC) {
-      return new RepMaxCDCChunker(digestUtil, in);
-    }
-    throw new UnsupportedOperationException(
-        format("chunking_function '%s' is not supported", chunkingFunction));
-  }
-
   @Override
   public void splitBlob(
       Digest digest,
       ChunkingFunction.Value chunkingFunction,
       StreamObserver<build.bazel.remote.execution.v2.Digest> digestObserver,
       RequestMetadata requestMetadata) {
-    HashFunction hashFn = HashFunction.get(digest.getDigestFunction());
-    DigestUtil digestUtil = new DigestUtil(hashFn);
-    // TODO route through chunkingFunction
-    try (InputStream input =
-        newBlobInput(
-            Compressor.Value.IDENTITY, digest, /* offset= */ 0, 10, DAYS, requestMetadata)) {
-      // need to specify hash
-      Iterator<Blob> chunkIterator = createBlobChunker(chunkingFunction, digestUtil, input);
-      // need to translate RuntimeException...
-      Set<build.bazel.remote.execution.v2.Digest> seen = new HashSet<>();
-      try {
-        while (chunkIterator.hasNext()) {
-          Blob chunk = chunkIterator.next();
-          Digest chunkDigest = chunk.getDigest();
-          if (chunkDigest.getSize() == 0) {
-            continue;
-          }
-          build.bazel.remote.execution.v2.Digest reDigest = DigestUtil.toDigest(chunkDigest);
-          digestObserver.onNext(reDigest);
-          // banal, still no benefit to batch on workers
-          if (!seen.contains(reDigest)) {
-            // need to push this into a future
-            if (!containsBlob(chunkDigest, null, requestMetadata)) {
-              putBlob(
-                  this,
-                  Compressor.Value.IDENTITY,
-                  chunkDigest,
-                  chunk.getData(),
-                  1,
-                  SECONDS,
-                  requestMetadata);
-            }
-            seen.add(reDigest);
-          }
-        }
-      } catch (RuntimeException e) {
-        // hasNext will throw io exception if input stream failed
-        propagateIfInstanceOf(e.getCause(), IOException.class);
-        throw e;
-      }
-      digestObserver.onCompleted();
-    } catch (IOException | InterruptedException | StatusException e) {
-      log.log(
-          Level.WARNING,
-          format("Split %s, %s failed", DigestUtil.toString(digest), chunkingFunction),
-          e);
-      digestObserver.onError(e);
-    }
+    contentAddressableStorage.splitBlob(digest, chunkingFunction, digestObserver, requestMetadata);
   }
 
   @VisibleForTesting

@@ -122,6 +122,9 @@ public class WorkerInstance extends NodeInstance {
               removeBlobLocation();
             } else {
               blobObserver.onError(t);
+              if (Status.fromThrowable(t).getCode() == Code.NOT_FOUND) {
+                removeBlobLocation();
+              }
             }
           }
 

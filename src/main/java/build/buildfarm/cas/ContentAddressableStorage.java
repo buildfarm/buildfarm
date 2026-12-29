@@ -14,7 +14,12 @@
 
 package build.buildfarm.cas;
 
+import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
+import static com.google.common.util.concurrent.Futures.immediateFuture;
+import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
+
 import build.bazel.remote.execution.v2.BatchReadBlobsResponse.Response;
+import build.bazel.remote.execution.v2.ChunkingFunction;
 import build.bazel.remote.execution.v2.Compressor;
 import build.bazel.remote.execution.v2.DigestFunction;
 import build.bazel.remote.execution.v2.RequestMetadata;
@@ -24,15 +29,23 @@ import build.buildfarm.common.InputStreamFactory;
 import build.buildfarm.common.Write;
 import build.buildfarm.v1test.Digest;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Iterables;
+import com.google.common.io.ByteStreams;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.protobuf.ByteString;
 import com.google.rpc.Code;
 import com.google.rpc.Status;
+import io.grpc.Context;
 import io.grpc.stub.ServerCallStreamObserver;
+import io.grpc.stub.StreamObserver;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.file.NoSuchFileException;
 import java.time.Duration;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import lombok.Getter;
 import net.jcip.annotations.ThreadSafe;
@@ -83,18 +96,85 @@ public interface ContentAddressableStorage extends InputStreamFactory {
    */
   boolean contains(Digest digest, build.bazel.remote.execution.v2.Digest.Builder result);
 
+  default boolean contains(
+      Digest digest,
+      build.bazel.remote.execution.v2.Digest.Builder result,
+      RequestMetadata requestMetadata)
+      throws InterruptedException {
+    return contains(digest, result);
+  }
+
   /** Indicates presence in the CAS for a sequence of digests. */
   Iterable<build.bazel.remote.execution.v2.Digest> findMissingBlobs(
       Iterable<build.bazel.remote.execution.v2.Digest> digests, DigestFunction.Value digestFunction)
       throws InterruptedException;
 
+  default ListenableFuture<Iterable<build.bazel.remote.execution.v2.Digest>> findMissingBlobs(
+      Iterable<build.bazel.remote.execution.v2.Digest> digests,
+      DigestFunction.Value digestFunction,
+      RequestMetadata requestMetadata) {
+    Thread lookup = Thread.currentThread();
+    Context context = Context.current();
+    Context.CancellationListener cancellation = ignored -> lookup.interrupt();
+    context.addListener(cancellation, directExecutor());
+    try {
+      Iterable<build.bazel.remote.execution.v2.Digest> nonEmptyDigests =
+          Iterables.filter(digests, digest -> digest.getSizeBytes() != 0);
+      return immediateFuture(
+          Iterables.isEmpty(nonEmptyDigests)
+              ? ImmutableList.of()
+              : findMissingBlobs(nonEmptyDigests, digestFunction));
+    } catch (InterruptedException e) {
+      return immediateFailedFuture(e);
+    } finally {
+      context.removeListener(cancellation);
+    }
+  }
+
+  default InputStream newInput(
+      Compressor.Value compressor,
+      Digest digest,
+      long offset,
+      long deadlineAfter,
+      TimeUnit deadlineAfterUnits,
+      RequestMetadata requestMetadata)
+      throws IOException {
+    return newInput(compressor, digest, offset);
+  }
+
+  /** Read a blob for an in-process consumer without waiting on transport readiness. */
+  default ListenableFuture<ByteString> getFuture(
+      Compressor.Value compressor, Digest digest, long count, RequestMetadata requestMetadata) {
+    if (digest.getSize() == 0) {
+      return immediateFuture(ByteString.EMPTY);
+    }
+    try (InputStream input = newInput(compressor, digest, 0)) {
+      return immediateFuture(
+          ByteString.readFrom(count > 0 ? ByteStreams.limit(input, count) : input));
+    } catch (NoSuchFileException e) {
+      return immediateFailedFuture(io.grpc.Status.NOT_FOUND.withCause(e).asException());
+    } catch (IOException e) {
+      return immediateFailedFuture(e);
+    }
+  }
+
   /** Retrieve a value from the CAS. */
   Blob get(Digest digest);
 
   /** Retrieve a set of blobs from the CAS represented by a future. */
-  ListenableFuture<List<Response>> getAllFuture(
+  default ListenableFuture<List<Response>> getAllFuture(
       Iterable<build.bazel.remote.execution.v2.Digest> digests,
-      DigestFunction.Value digestFunction);
+      DigestFunction.Value digestFunction) {
+    return BlobReads.batchRead(this, digests, digestFunction);
+  }
+
+  default void splitBlob(
+      Digest digest,
+      ChunkingFunction.Value chunkingFunction,
+      StreamObserver<build.bazel.remote.execution.v2.Digest> observer,
+      RequestMetadata requestMetadata) {
+    BlobSplitter.split(this, digest, chunkingFunction, observer, requestMetadata);
+  }
 
   /** Retrieve a value from the CAS by streaming content when ready */
   void get(

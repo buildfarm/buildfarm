@@ -14,10 +14,6 @@
 
 package build.buildfarm.shard.instance;
 
-import static build.buildfarm.cas.ContentAddressableStorage.NOT_FOUND;
-import static build.buildfarm.cas.ContentAddressableStorage.OK;
-import static build.buildfarm.cas.ContentAddressableStorage.POPULATE_SIZE_FOR_HASH;
-import static build.buildfarm.cas.ContentAddressableStorage.filterMissingDigests;
 import static build.buildfarm.common.Actions.asExecutionStatus;
 import static build.buildfarm.common.Actions.checkPreconditionFailure;
 import static build.buildfarm.common.Actions.invalidActionVerboseMessage;
@@ -26,7 +22,7 @@ import static build.buildfarm.common.Errors.VIOLATION_TYPE_MISSING;
 import static build.buildfarm.common.config.Backplane.BACKPLANE_TYPE.SHARD;
 import static build.buildfarm.common.grpc.Channels.createChannel;
 import static build.buildfarm.shard.Util.SHARD_IS_RETRIABLE;
-import static build.buildfarm.shard.Util.correctMissingBlob;
+import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Throwables.throwIfUnchecked;
 import static com.google.common.util.concurrent.Futures.addCallback;
@@ -55,9 +51,7 @@ import build.bazel.remote.execution.v2.ActionCacheGrpc;
 import build.bazel.remote.execution.v2.ActionCacheGrpc.ActionCacheFutureStub;
 import build.bazel.remote.execution.v2.ActionCacheUpdateCapabilities;
 import build.bazel.remote.execution.v2.ActionResult;
-import build.bazel.remote.execution.v2.BatchReadBlobsResponse.Response;
 import build.bazel.remote.execution.v2.CacheCapabilities;
-import build.bazel.remote.execution.v2.ChunkingFunction;
 import build.bazel.remote.execution.v2.Command;
 import build.bazel.remote.execution.v2.Compressor;
 import build.bazel.remote.execution.v2.Digest;
@@ -100,7 +94,6 @@ import build.buildfarm.common.config.AC;
 import build.buildfarm.common.config.BuildfarmConfigs;
 import build.buildfarm.common.function.CountingConsumer;
 import build.buildfarm.common.grpc.DeadlineStubSupplier;
-import build.buildfarm.common.grpc.UniformDelegateServerCallStreamObserver;
 import build.buildfarm.common.redis.RedisHashtags;
 import build.buildfarm.instance.Instance;
 import build.buildfarm.instance.server.Filter;
@@ -108,12 +101,7 @@ import build.buildfarm.instance.server.NodeInstance;
 import build.buildfarm.instance.stub.StubInstance;
 import build.buildfarm.metrics.prometheus.PrometheusPublisher;
 import build.buildfarm.shard.DispatchedMonitor;
-import build.buildfarm.shard.RemoteInputStreamFactory;
-import build.buildfarm.shard.Shard;
-import build.buildfarm.shard.Util;
 import build.buildfarm.shard.WorkerStubs;
-import build.buildfarm.shard.WorkersCallback;
-import build.buildfarm.shard.Writes;
 import build.buildfarm.shard.ac.ShardActionCache;
 import build.buildfarm.shard.ac.WorkerShardActionCache;
 import build.buildfarm.shard.backplane.RedisShardBackplane;
@@ -139,12 +127,10 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Stopwatch;
 import com.google.common.base.Strings;
 import com.google.common.cache.LoadingCache;
-import com.google.common.collect.FluentIterable;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
-import com.google.common.io.ByteStreams;
 import com.google.common.util.concurrent.FutureCallback;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
@@ -169,25 +155,14 @@ import io.grpc.Status.Code;
 import io.grpc.StatusException;
 import io.grpc.StatusRuntimeException;
 import io.grpc.protobuf.StatusProto;
-import io.grpc.stub.ServerCallStreamObserver;
-import io.grpc.stub.StreamObserver;
 import io.netty.handler.codec.http.QueryStringDecoder;
 import io.prometheus.client.Counter;
 import io.prometheus.client.Gauge;
-import io.prometheus.client.Histogram;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.URI;
-import java.nio.file.NoSuchFileException;
-import java.time.Instant;
-import java.util.AbstractMap;
-import java.util.ArrayDeque;
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.Deque;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -209,7 +184,6 @@ import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
-import java.util.stream.Collectors;
 import javax.naming.ConfigurationException;
 import lombok.extern.java.Log;
 import org.jspecify.annotations.Nullable;
@@ -230,13 +204,6 @@ public class ServerInstance extends NodeInstance {
       Counter.build().name("merged_executions").help("Merged executions.").register();
   private static final Gauge preQueueSize =
       Gauge.build().name("pre_queue_size").help("Pre queue size.").register();
-  private static final Counter casHitCounter =
-      Counter.build()
-          .name("cas_hit")
-          .help("Number of successful CAS hits from worker-worker.")
-          .register();
-  private static final Counter casMissCounter =
-      Counter.build().name("cas_miss").help("Number of CAS misses from worker-worker.").register();
   private static final Counter requeueFailureCounter =
       Counter.build()
           .name("requeue_failure")
@@ -270,12 +237,6 @@ public class ServerInstance extends NodeInstance {
   private static final Gauge queueSize =
       Gauge.build().name("queue_size").labelNames("queue_name").help("Queue size.").register();
 
-  private static final Histogram ioMetric =
-      Histogram.build()
-          .name("io_bytes_read")
-          .buckets(new double[] {10, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000})
-          .help("Read I/O (bytes)")
-          .register();
   private static final Scannable<String> bindings =
       new IterableScannable<>(
           "bindings",
@@ -285,10 +246,9 @@ public class ServerInstance extends NodeInstance {
   private final Runnable onStop;
   private final long maxEntrySizeBytes;
   private final Backplane backplane;
+  private final boolean ownsBackplane;
   private final ActionCache actionCache;
-  private final RemoteInputStreamFactory remoteInputStreamFactory;
   private final com.google.common.cache.LoadingCache<String, StubInstance> workerStubs;
-  private final Random rand;
   private final Thread dispatchedMonitor;
   private final Duration maxActionTimeout;
   private AsyncCache<build.buildfarm.v1test.Digest, Directory> directoryCache;
@@ -296,7 +256,6 @@ public class ServerInstance extends NodeInstance {
   private AsyncCache<build.buildfarm.v1test.Digest, Action> digestToActionCache;
   private Cache<RequestMetadata, Boolean> recentCacheServedExecutions;
 
-  private final Writes writes = new Writes(this::writeInstanceSupplier);
   private final int maxCpu;
   private final int maxRequeueAttempts;
 
@@ -371,10 +330,10 @@ public class ServerInstance extends NodeInstance {
         /* mergeExecutions= */ false,
         onStop,
         /* workerStubs= */ null,
-        new Random(),
         BuildfarmExecutors.getActionCacheFetchServicePool(),
         /* ensureOutputsPresent= */ true,
-        storage);
+        storage,
+        /* ownsBackplane= */ false);
   }
 
   private static ActionCache createActionCaches(
@@ -508,10 +467,10 @@ public class ServerInstance extends NodeInstance {
         mergeExecutions,
         onStop,
         workerStubs,
-        rand,
         actionCacheFetchService,
         ensureOutputsPresent,
-        /* localStorage= */ null);
+        new ShardCAS(backplane, workerStubs, rand, maxEntrySizeBytes),
+        /* ownsBackplane= */ true);
   }
 
   private ServerInstance(
@@ -528,23 +487,23 @@ public class ServerInstance extends NodeInstance {
       boolean useDenyList,
       boolean mergeExecutions,
       Runnable onStop,
-      LoadingCache<String, StubInstance> workerStubs,
-      Random rand,
+      @Nullable LoadingCache<String, StubInstance> workerStubs,
       ListeningExecutorService actionCacheFetchService,
       boolean ensureOutputsPresent,
-      @Nullable ContentAddressableStorage localStorage) {
+      ContentAddressableStorage storage,
+      boolean ownsBackplane) {
     super(
         name,
-        localStorage,
+        storage,
         /* actionCache= */ actionCache,
         /* outstandingOperations= */ null,
         /* completedOperations= */ null,
         /* activeBlobWrites= */ null,
         ensureOutputsPresent);
     this.backplane = backplane;
+    this.ownsBackplane = ownsBackplane;
     this.actionCache = actionCache;
-    this.workerStubs = workerStubs;
-    this.rand = rand;
+    this.workerStubs = ownsBackplane ? checkNotNull(workerStubs) : workerStubs;
     this.onStop = onStop;
     this.maxEntrySizeBytes = maxEntrySizeBytes;
     this.maxCpu = maxCpu;
@@ -671,12 +630,6 @@ public class ServerInstance extends NodeInstance {
     backplane.setOnUnsubscribe(this::stop);
 
     initializeCaches();
-
-    remoteInputStreamFactory =
-        localStorage != null
-            ? null
-            : new RemoteInputStreamFactory(
-                backplane, rand, workerStubs, this::removeMalfunctioningWorker);
 
     if (runDispatchedMonitor) {
       dispatchedMonitor =
@@ -890,7 +843,7 @@ public class ServerInstance extends NodeInstance {
   public void start(String publicName) throws IOException {
     stopped = false;
     // An embedded scheduler uses the worker's already-started backplane.
-    if (contentAddressableStorage == null) {
+    if (ownsBackplane) {
       try {
         backplane.start(publicName, workerStubs::invalidate);
       } catch (RuntimeException e) {
@@ -935,7 +888,7 @@ public class ServerInstance extends NodeInstance {
     actionCacheFetchService.shutdown();
     onStop.run();
     // The embedded scheduler and worker share the backplane; the worker owns its lifetime.
-    if (contentAddressableStorage == null) {
+    if (ownsBackplane) {
       backplane.stop();
     }
     if (!contextDeadlineScheduler.awaitTermination(10, SECONDS)) {
@@ -961,7 +914,7 @@ public class ServerInstance extends NodeInstance {
       }
     }
     actionCacheFetchService.shutdownNow();
-    if (workerStubs != null) {
+    if (ownsBackplane) {
       workerStubs.invalidateAll();
     }
     log.log(Level.FINER, format("Instance %s has been stopped", getName()));
@@ -970,42 +923,27 @@ public class ServerInstance extends NodeInstance {
   }
 
   @Override
+  protected ListenableFuture<ByteString> getBlobFuture(
+      Compressor.Value compressor,
+      build.buildfarm.v1test.Digest digest,
+      long count,
+      RequestMetadata requestMetadata) {
+    return contentAddressableStorage.getFuture(compressor, digest, count, requestMetadata);
+  }
+
+  @Override
   public boolean containsBlob(
       build.buildfarm.v1test.Digest digest, Digest.Builder result, RequestMetadata requestMetadata)
       throws InterruptedException {
-    if (contentAddressableStorage != null) {
-      return digest.getSize() == 0 || super.containsBlob(digest, result, requestMetadata);
-    }
-    Iterable<Digest> missingOrPopulated;
     try {
-      missingOrPopulated =
-          findMissingBlobs(
-                  ImmutableList.of(DigestUtil.toDigest(digest)),
-                  digest.getDigestFunction(),
-                  requestMetadata)
-              .get();
-    } catch (ExecutionException e) {
-      throwIfUnchecked(e.getCause());
-      throw new RuntimeException(e.getCause());
-    }
-    if (digest.getSize() == POPULATE_SIZE_FOR_HASH) {
-      Digest responseDigest = Iterables.getOnlyElement(missingOrPopulated, null);
-      if (responseDigest == null || responseDigest.getSizeBytes() == POPULATE_SIZE_FOR_HASH) {
-        return false;
+      if (inDenyList(requestMetadata)) {
+        throw Status.UNAVAILABLE.withDescription(BLOCK_LIST_ERROR).asRuntimeException();
       }
-      result.mergeFrom(responseDigest);
-      return true;
+    } catch (IOException e) {
+      throw Status.fromThrowable(e).asRuntimeException();
     }
-    if (digest.getSize() == -1) {
-      // A lookup that omits the digest has not resolved its size.
-      Digest responseDigest = Iterables.getOnlyElement(missingOrPopulated, null);
-      if (responseDigest == null || responseDigest.getSizeBytes() == -1) {
-        return false;
-      }
-      result.mergeFrom(responseDigest);
-      return true;
-    }
-    return Iterables.isEmpty(missingOrPopulated);
+    return digest.getSize() == 0
+        || contentAddressableStorage.contains(digest, result, requestMetadata);
   }
 
   @Override
@@ -1025,718 +963,7 @@ public class ServerInstance extends NodeInstance {
       return immediateFailedFuture(Status.fromThrowable(e).asException());
     }
 
-    // Empty blobs are an exceptional case. Filter them out.
-    // If the user only requested empty blobs we can immediately tell them we already have it.
-    Iterable<Digest> nonEmptyDigests =
-        Iterables.filter(blobDigests, digest -> digest.getSizeBytes() != 0);
-    if (Iterables.isEmpty(nonEmptyDigests)) {
-      return immediateFuture(ImmutableList.of());
-    }
-
-    if (contentAddressableStorage != null) {
-      return super.findMissingBlobs(nonEmptyDigests, digestFunction, requestMetadata);
-    }
-    if (configs.getServer().isFindMissingBlobsViaBackplane()) {
-      return findMissingBlobsViaBackplane(nonEmptyDigests, digestFunction, requestMetadata);
-    }
-
-    return findMissingBlobsQueryingEachWorker(nonEmptyDigests, digestFunction, requestMetadata);
-  }
-
-  class FindMissingResponseEntry {
-    final String worker;
-    final long elapsedMicros;
-    final Throwable exception;
-    final int stillMissingAfter;
-
-    FindMissingResponseEntry(
-        String worker, long elapsedMicros, Throwable exception, int stillMissingAfter) {
-      this.worker = worker;
-      this.elapsedMicros = elapsedMicros;
-      this.exception = exception;
-      this.stillMissingAfter = stillMissingAfter;
-    }
-  }
-
-  // A more accurate way to verify missing blobs is to ask the CAS participants directly if they
-  // have the blobs.  To do this, we get all the worker nodes that are participating in the CAS
-  // as a random list to begin our search.  If there are no workers available, tell the client all
-  // blobs are missing.
-  private ListenableFuture<Iterable<Digest>> findMissingBlobsQueryingEachWorker(
-      Iterable<Digest> nonEmptyDigests,
-      DigestFunction.Value digestFunction,
-      RequestMetadata requestMetadata) {
-    Deque<String> workers;
-    try {
-      List<String> workersList =
-          backplane.getStorageWorkers().stream()
-              .map(w -> w.getEndpoint())
-              .collect(Collectors.toList());
-      Collections.shuffle(workersList, rand);
-      workers = new ArrayDeque<>(workersList);
-    } catch (IOException e) {
-      return immediateFailedFuture(Status.fromThrowable(e).asException());
-    }
-    if (workers.isEmpty()) {
-      return immediateFuture(nonEmptyDigests);
-    }
-    // yup, need to filter and sort these so we know when we're done
-    Set<String> completeHashes =
-        FluentIterable.from(nonEmptyDigests)
-            .filter(digest -> digest.getSizeBytes() == POPULATE_SIZE_FOR_HASH)
-            .transform(Digest::getHash)
-            .toSet();
-
-    // Search through all of the workers to decide which CAS blobs are missing.
-    SettableFuture<Iterable<Digest>> missingDigestsFuture = SettableFuture.create();
-    findMissingBlobsOnWorker(
-        UUID.randomUUID().toString(),
-        nonEmptyDigests,
-        completeHashes,
-        digestFunction,
-        workers,
-        /* responses= */ ImmutableList.builder(),
-        /* populatedDigests= */ ImmutableList.builder(),
-        Iterables.size(nonEmptyDigests),
-        Context.current().fixedContextExecutor(directExecutor()),
-        missingDigestsFuture,
-        requestMetadata);
-    return missingDigestsFuture;
-  }
-
-  // This is a faster strategy to check missing blobs which does not require querying the CAS.
-  // With hundreds of worker machines, it may be too expensive to query all of them for "find
-  // missing blobs".
-  // Workers register themselves with the backplane for a 30-second window, and if they fail to
-  // re-register within this time frame, they are automatically removed from the backplane. While
-  // this alternative strategy for finding missing blobs is faster and more cost-effective than
-  // the exhaustive approach of querying each worker to find the digest, it comes with a higher
-  // risk of returning expired workers despite filtering by active workers below. This is because
-  // the strategy may return workers that have expired in the last 30 seconds. However, checking
-  // workers directly is not a guarantee either since workers could leave the cluster after being
-  // queried. Ultimately, it will come down to the client's resiliency if the backplane is
-  // out-of-date and the server lies about which blobs are actually present. We provide this
-  // alternative strategy for calculating missing blobs.
-  private ListenableFuture<Iterable<Digest>> findMissingBlobsViaBackplane(
-      Iterable<Digest> nonEmptyDigests,
-      DigestFunction.Value digestFunction,
-      RequestMetadata requestMetadata) {
-    try {
-      Set<Digest> uniqueDigests = new HashSet<>();
-      nonEmptyDigests.forEach(uniqueDigests::add);
-      // convert in, convert out?
-      Map<build.buildfarm.v1test.Digest, Set<String>> foundBlobs =
-          backplane.getBlobDigestsWorkers(
-              Iterables.transform(uniqueDigests, d -> DigestUtil.fromDigest(d, digestFunction)));
-      Set<String> workerSet =
-          backplane.getStorageWorkers().stream()
-              .map(w -> w.getEndpoint())
-              .collect(Collectors.toSet());
-      Map<String, Long> workersStartTime = backplane.getWorkersStartTimeInEpochSecs(workerSet);
-      Map<Digest, Set<String>> digestAndWorkersMap =
-          uniqueDigests.stream()
-              .map(
-                  digest -> {
-                    Set<String> initialWorkers =
-                        foundBlobs.getOrDefault(
-                            DigestUtil.fromDigest(digest, digestFunction), Collections.emptySet());
-                    return new AbstractMap.SimpleEntry<>(
-                        digest,
-                        filterAndAdjustWorkersForDigest(
-                            DigestUtil.fromDigest(digest, digestFunction),
-                            initialWorkers,
-                            workerSet,
-                            workersStartTime));
-                  })
-              .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
-
-      ListenableFuture<Iterable<Digest>> missingDigestFuture =
-          immediateFuture(
-              digestAndWorkersMap.entrySet().stream()
-                  .filter(entry -> entry.getValue().isEmpty())
-                  .map(Map.Entry::getKey)
-                  .collect(Collectors.toList()));
-      return transformAsync(
-          missingDigestFuture,
-          (missingDigest) -> {
-            extendLeaseForDigests(digestAndWorkersMap, digestFunction, requestMetadata);
-            return immediateFuture(missingDigest);
-          },
-          // Propagate context values but don't cascade its cancellation for downstream calls.
-          Context.current().fork().fixedContextExecutor(directExecutor()));
-    } catch (Exception e) {
-      log.log(Level.SEVERE, "find missing blob via backplane failed", e);
-      return immediateFailedFuture(Status.fromThrowable(e).asException());
-    }
-  }
-
-  private Set<String> filterAndAdjustWorkersForDigest(
-      build.buildfarm.v1test.Digest digest,
-      Set<String> originalWorkerSetWithDigest,
-      Set<String> activeWorkers,
-      Map<String, Long> workersStartTime) {
-    long insertTime;
-    try {
-      insertTime = backplane.getDigestInsertTime(digest);
-    } catch (IOException e) {
-      log.log(
-          Level.WARNING,
-          format("failed to get digest (%s) insertion time", DigestUtil.toString(digest)));
-      return Collections.emptySet();
-    }
-    Set<String> activeWorkersWithDigest =
-        Sets.intersection(originalWorkerSetWithDigest, activeWorkers);
-    Set<String> workersStartedBeforeDigestInsertion =
-        activeWorkersWithDigest.stream()
-            .filter(
-                worker ->
-                    workersStartTime.getOrDefault(worker, Instant.now().getEpochSecond())
-                        < insertTime)
-            .collect(Collectors.toSet());
-    Set<String> workersToBeRemoved =
-        Sets.difference(originalWorkerSetWithDigest, workersStartedBeforeDigestInsertion)
-            .immutableCopy();
-    if (!workersToBeRemoved.isEmpty()) {
-      try {
-        log.log(
-            Level.FINE,
-            format("adjusting locations for the digest %s", DigestUtil.toString(digest)));
-        backplane.adjustBlobLocations(digest, Collections.emptySet(), workersToBeRemoved);
-      } catch (IOException e) {
-        log.log(
-            Level.WARNING,
-            format("error adjusting blob location for %s", DigestUtil.toString(digest)),
-            e);
-      }
-    }
-    return workersStartedBeforeDigestInsertion;
-  }
-
-  private void extendLeaseForDigests(
-      Map<Digest, Set<String>> digestAndWorkersMap,
-      DigestFunction.Value digestFunction,
-      RequestMetadata requestMetadata) {
-    Map<String, Set<Digest>> workerAndDigestMap = new HashMap<>();
-    digestAndWorkersMap.forEach(
-        (digest, workers) ->
-            workers.forEach(
-                worker ->
-                    workerAndDigestMap.computeIfAbsent(worker, w -> new HashSet<>()).add(digest)));
-
-    workerAndDigestMap.forEach(
-        (worker, digests) ->
-            workerStub(worker).findMissingBlobs(digests, digestFunction, requestMetadata));
-
-    try {
-      backplane.updateDigestsExpiry(
-          Iterables.transform(
-              digestAndWorkersMap.keySet(), d -> DigestUtil.fromDigest(d, digestFunction)));
-    } catch (IOException e) {
-      log.log(
-          Level.WARNING,
-          format(
-              "Failed to update expiry duration for digests (%s) insertion time",
-              digestAndWorkersMap.keySet()));
-    }
-  }
-
-  private void findMissingBlobsOnWorker(
-      String requestId,
-      Iterable<Digest> blobDigests,
-      Set<String> completeHashes,
-      DigestFunction.Value digestFunction,
-      Deque<String> workers,
-      ImmutableList.Builder<FindMissingResponseEntry> responses,
-      ImmutableList.Builder<Digest> populatedDigests,
-      int originalSize,
-      Executor executor,
-      SettableFuture<Iterable<Digest>> missingDigestsFuture,
-      RequestMetadata requestMetadata) {
-    String worker = workers.removeFirst();
-    ListenableFuture<Iterable<Digest>> workerMissingBlobsFuture =
-        workerStub(worker).findMissingBlobs(blobDigests, digestFunction, requestMetadata);
-
-    Stopwatch stopwatch = Stopwatch.createStarted();
-    addCallback(
-        workerMissingBlobsFuture,
-        new FutureCallback<>() {
-          @Override
-          public void onSuccess(Iterable<Digest> missingDigests) {
-            // filter digests for members of completeHashes
-            // any matching are added to the populatedDigests
-            // any not matching remain as missingDigests
-            missingDigests =
-                filterMissingDigests(missingDigests, completeHashes, populatedDigests::add);
-            // no more missingDigests means our result is set
-            if (Iterables.isEmpty(missingDigests) || workers.isEmpty()) {
-              missingDigestsFuture.set(Iterables.concat(populatedDigests.build(), missingDigests));
-            } else {
-              responses.add(
-                  new FindMissingResponseEntry(
-                      worker,
-                      stopwatch.elapsed(MICROSECONDS),
-                      null,
-                      Iterables.size(missingDigests)));
-              findMissingBlobsOnWorker(
-                  requestId,
-                  missingDigests,
-                  completeHashes,
-                  digestFunction,
-                  workers,
-                  responses,
-                  populatedDigests,
-                  originalSize,
-                  executor,
-                  missingDigestsFuture,
-                  requestMetadata);
-            }
-          }
-
-          @Override
-          public void onFailure(Throwable t) {
-            responses.add(
-                new FindMissingResponseEntry(
-                    worker, stopwatch.elapsed(MICROSECONDS), t, Iterables.size(blobDigests)));
-            Status status = Status.fromThrowable(t);
-            if (status.getCode() == Code.UNAVAILABLE || status.getCode() == Code.UNIMPLEMENTED) {
-              removeMalfunctioningWorker(worker, t, "findMissingBlobs(" + requestId + ")");
-            } else if (status.getCode() == Code.DEADLINE_EXCEEDED) {
-              for (FindMissingResponseEntry response : responses.build()) {
-                log.log(
-                    response.exception == null ? Level.WARNING : Level.SEVERE,
-                    format(
-                        "DEADLINE_EXCEEDED: findMissingBlobs(%s) %s: %d remaining of %d %dus%s",
-                        requestId,
-                        response.worker,
-                        response.stillMissingAfter,
-                        originalSize,
-                        response.elapsedMicros,
-                        response.exception != null ? ": " + response.exception.toString() : ""));
-              }
-              missingDigestsFuture.setException(status.asException());
-            } else if (status.getCode() == Code.CANCELLED
-                || Context.current().isCancelled()
-                || !SHARD_IS_RETRIABLE.test(status)) {
-              // do nothing further if we're cancelled
-              missingDigestsFuture.setException(status.asException());
-            } else {
-              // why not, always
-              workers.addLast(worker);
-            }
-
-            if (!missingDigestsFuture.isDone()) {
-              if (workers.isEmpty()) {
-                missingDigestsFuture.set(Iterables.concat(populatedDigests.build(), blobDigests));
-              } else {
-                findMissingBlobsOnWorker(
-                    requestId,
-                    blobDigests,
-                    completeHashes,
-                    digestFunction,
-                    workers,
-                    responses,
-                    populatedDigests,
-                    originalSize,
-                    executor,
-                    missingDigestsFuture,
-                    requestMetadata);
-              }
-            }
-          }
-        },
-        executor);
-  }
-
-  private void fetchBlobFromWorker(
-      Compressor.Value compressor,
-      build.buildfarm.v1test.Digest blobDigest,
-      Deque<String> workers,
-      long offset,
-      long count,
-      ServerCallStreamObserver<ByteString> blobObserver,
-      RequestMetadata requestMetadata) {
-    String worker = workers.removeFirst();
-    workerStub(worker)
-        .getBlob(
-            compressor,
-            blobDigest,
-            offset,
-            count,
-            new UniformDelegateServerCallStreamObserver<ByteString>(blobObserver) {
-              long received = 0;
-
-              @Override
-              public void onNext(ByteString nextChunk) {
-                blobObserver.onNext(nextChunk);
-                received += nextChunk.size();
-                ioMetric.observe(nextChunk.size());
-              }
-
-              @Override
-              public void onError(Throwable t) {
-                Status status = Status.fromThrowable(t);
-                if (status.getCode() == Code.UNAVAILABLE
-                    || status.getCode() == Code.UNIMPLEMENTED) {
-                  removeMalfunctioningWorker(
-                      worker, t, "getBlob(" + DigestUtil.toString(blobDigest) + ")");
-                } else if (status.getCode() == Code.NOT_FOUND) {
-                  casMissCounter.inc();
-                  log.log(
-                      configs.getServer().isEnsureOutputsPresent() ? Level.WARNING : Level.FINER,
-                      worker + " did not contain " + DigestUtil.toString(blobDigest));
-                  // ignore this, the worker will update the backplane eventually
-                } else if (status.getCode() != Code.DEADLINE_EXCEEDED
-                    && SHARD_IS_RETRIABLE.test(status)) {
-                  // why not, always
-                  workers.addLast(worker);
-                } else {
-                  log.log(
-                      Level.WARNING,
-                      format(
-                          "%s: read(%s) on worker %s after %d bytes of content",
-                          status.getCode().name(),
-                          DigestUtil.toString(blobDigest),
-                          worker,
-                          received));
-                  blobObserver.onError(t);
-                  return;
-                }
-
-                if (workers.isEmpty()) {
-                  blobObserver.onError(Status.NOT_FOUND.asException());
-                } else {
-                  if (count < received) {
-                    blobObserver.onError(
-                        new IllegalArgumentException(
-                            format("count (%d) < received (%d)", count, received)));
-                  } else {
-                    long nextCount = count - received;
-                    if (nextCount == 0) {
-                      // be gracious and terminate the blobObserver here
-                      onCompleted();
-                    } else {
-                      try {
-                        fetchBlobFromWorker(
-                            compressor,
-                            blobDigest,
-                            workers,
-                            offset + received,
-                            nextCount,
-                            blobObserver,
-                            requestMetadata);
-                      } catch (Exception e) {
-                        blobObserver.onError(e);
-                      }
-                    }
-                  }
-                }
-              }
-
-              @Override
-              public void onCompleted() {
-                blobObserver.onCompleted();
-                casHitCounter.inc();
-              }
-            },
-            requestMetadata);
-  }
-
-  @Override
-  protected ListenableFuture<ByteString> getBlobFuture(
-      Compressor.Value compressor,
-      build.buildfarm.v1test.Digest digest,
-      long count,
-      RequestMetadata requestMetadata) {
-    if (contentAddressableStorage == null) {
-      return super.getBlobFuture(compressor, digest, count, requestMetadata);
-    }
-    if (digest.getSize() == 0) {
-      return immediateFuture(ByteString.EMPTY);
-    }
-    // Server-side reads have no gRPC transport to drive the CAS stream's on-ready callback.
-    try (InputStream input = contentAddressableStorage.newInput(compressor, digest, 0)) {
-      return immediateFuture(
-          ByteString.readFrom(count > 0 ? ByteStreams.limit(input, count) : input));
-    } catch (NoSuchFileException e) {
-      return immediateFailedFuture(Status.NOT_FOUND.withCause(e).asException());
-    } catch (IOException e) {
-      return immediateFailedFuture(e);
-    }
-  }
-
-  @Override
-  public ListenableFuture<List<Response>> getAllBlobsFuture(
-      Iterable<Digest> digests, DigestFunction.Value digestFunction) {
-    Executor contextExecutor = Context.current().fixedContextExecutor(directExecutor());
-    return allAsList(
-        Iterables.transform(
-            digests,
-            digest ->
-                catching(
-                    transform(
-                        getBlobFuture(
-                            Compressor.Value.IDENTITY,
-                            DigestUtil.fromDigest(digest, digestFunction),
-                            RequestMetadata.getDefaultInstance()),
-                        blob -> {
-                          Response.Builder response = Response.newBuilder().setDigest(digest);
-                          if (blob == null) {
-                            response.setStatus(NOT_FOUND);
-                          } else {
-                            response.setData(blob).setStatus(OK);
-                          }
-                          return response.build();
-                        },
-                        contextExecutor),
-                    Exception.class,
-                    e -> {
-                      com.google.rpc.Status status =
-                          e instanceof NoSuchFileException
-                              ? NOT_FOUND
-                              : StatusProto.fromThrowable(e);
-                      if (status == null) {
-                        status =
-                            com.google.rpc.Status.newBuilder()
-                                .setCode(Status.fromThrowable(e).getCode().value())
-                                .build();
-                      }
-                      return Response.newBuilder().setDigest(digest).setStatus(status).build();
-                    },
-                    contextExecutor)));
-  }
-
-  @Override
-  public void getBlob(
-      Compressor.Value compressor,
-      build.buildfarm.v1test.Digest blobDigest,
-      long offset,
-      long count,
-      ServerCallStreamObserver<ByteString> blobObserver,
-      RequestMetadata requestMetadata) {
-    if (contentAddressableStorage != null) {
-      super.getBlob(
-          compressor,
-          blobDigest,
-          offset,
-          count,
-          new UniformDelegateServerCallStreamObserver<ByteString>(blobObserver) {
-            @Override
-            public void onNext(ByteString content) {
-              blobObserver.onNext(content);
-            }
-
-            @Override
-            public void onError(Throwable failure) {
-              blobObserver.onError(
-                  failure instanceof NoSuchFileException
-                      ? Status.NOT_FOUND.withCause(failure).asException()
-                      : failure);
-            }
-
-            @Override
-            public void onCompleted() {
-              blobObserver.onCompleted();
-            }
-          },
-          requestMetadata);
-      return;
-    }
-    List<String> workersList;
-    Set<String> workerSet;
-    Set<String> locationSet;
-    try {
-      workerSet =
-          backplane.getStorageWorkers().stream()
-              .map(w -> w.getEndpoint())
-              .collect(Collectors.toSet());
-      locationSet = backplane.getBlobLocationSet(blobDigest);
-      workersList = new ArrayList<>(Sets.intersection(locationSet, workerSet));
-    } catch (IOException e) {
-      blobObserver.onError(e);
-      return;
-    }
-    boolean emptyWorkerList = workersList.isEmpty();
-    final ListenableFuture<List<String>> populatedWorkerListFuture;
-    if (emptyWorkerList) {
-      log.log(
-          Level.FINER,
-          format(
-              "worker list was initially empty for %s, attempting to correct",
-              DigestUtil.toString(blobDigest)));
-      populatedWorkerListFuture =
-          transform(
-              correctMissingBlob(
-                  backplane,
-                  workerSet,
-                  locationSet,
-                  this::workerStub,
-                  blobDigest,
-                  directExecutor(),
-                  RequestMetadata.getDefaultInstance()),
-              (foundOnWorkers) -> {
-                log.log(
-                    Level.FINER,
-                    format(
-                        "worker list was corrected for %s to be %s",
-                        DigestUtil.toString(blobDigest), foundOnWorkers.toString()));
-                Iterables.addAll(workersList, foundOnWorkers);
-                return workersList;
-              },
-              directExecutor());
-    } else {
-      populatedWorkerListFuture = immediateFuture(workersList);
-    }
-
-    Context ctx = Context.current();
-    ServerCallStreamObserver<ByteString> chunkObserver =
-        new UniformDelegateServerCallStreamObserver<ByteString>(blobObserver) {
-          boolean triedCheck = emptyWorkerList;
-
-          @Override
-          public void onNext(ByteString nextChunk) {
-            blobObserver.onNext(nextChunk);
-          }
-
-          @Override
-          public void onError(Throwable t) {
-            Status status = Status.fromThrowable(t);
-            if (status.getCode() == Code.NOT_FOUND && !triedCheck) {
-              triedCheck = true;
-              workersList.clear();
-              final ListenableFuture<List<String>> workersListFuture;
-              log.log(
-                  Level.FINER,
-                  format(
-                      "worker list was depleted for %s, attempting to correct",
-                      DigestUtil.toString(blobDigest)));
-              workersListFuture =
-                  transform(
-                      correctMissingBlob(
-                          backplane,
-                          workerSet,
-                          locationSet,
-                          ServerInstance.this::workerStub,
-                          blobDigest,
-                          directExecutor(),
-                          RequestMetadata.getDefaultInstance()),
-                      (foundOnWorkers) -> {
-                        log.log(
-                            Level.FINER,
-                            format(
-                                "worker list was corrected after depletion for %s to be %s",
-                                DigestUtil.toString(blobDigest), foundOnWorkers.toString()));
-                        Iterables.addAll(workersList, foundOnWorkers);
-                        return workersList;
-                      },
-                      directExecutor());
-              final ServerCallStreamObserver<ByteString> checkedChunkObserver = this;
-              addCallback(
-                  workersListFuture,
-                  new WorkersCallback(rand) {
-                    @Override
-                    public void onQueue(Deque<String> workers) {
-                      ctx.run(
-                          () -> {
-                            try {
-                              fetchBlobFromWorker(
-                                  compressor,
-                                  blobDigest,
-                                  workers,
-                                  offset,
-                                  count,
-                                  checkedChunkObserver,
-                                  requestMetadata);
-                            } catch (Exception e) {
-                              onFailure(e);
-                            }
-                          });
-                    }
-
-                    @Override
-                    public void onFailure(Throwable t) {
-                      blobObserver.onError(t);
-                    }
-                  },
-                  directExecutor());
-            } else {
-              blobObserver.onError(t);
-            }
-          }
-
-          @Override
-          public void onCompleted() {
-            blobObserver.onCompleted();
-          }
-        };
-    addCallback(
-        populatedWorkerListFuture,
-        new WorkersCallback(rand) {
-          @Override
-          public void onQueue(Deque<String> workers) {
-            ctx.run(
-                () -> {
-                  try {
-                    fetchBlobFromWorker(
-                        compressor,
-                        blobDigest,
-                        workers,
-                        offset,
-                        count,
-                        chunkObserver,
-                        requestMetadata);
-                  } catch (Exception e) {
-                    onFailure(e);
-                  }
-                });
-          }
-
-          @Override
-          public void onFailure(Throwable t) {
-            blobObserver.onError(t);
-          }
-        },
-        directExecutor());
-  }
-
-  private Instance writeInstanceSupplier() {
-    String worker = getRandomWritingWorker();
-    return workerStub(worker);
-  }
-
-  String getRandomWritingWorker() {
-    try {
-      return Shard.getRandomWritingWorker(backplane, rand);
-    } catch (NoAvailableWorkersException e) {
-      throw Status.UNAVAILABLE.withDescription(e.getMessage()).withCause(e).asRuntimeException();
-    } catch (IOException e) {
-      throw Status.fromThrowable(e).asRuntimeException();
-    }
-  }
-
-  private Instance workerStub(String worker) {
-    return WorkerStubs.get(workerStubs, worker);
-  }
-
-  @Override
-  public InputStream newBlobInput(
-      Compressor.Value compressor,
-      build.buildfarm.v1test.Digest digest,
-      long offset,
-      long deadlineAfter,
-      TimeUnit deadlineAfterUnits,
-      RequestMetadata requestMetadata)
-      throws IOException {
-    if (contentAddressableStorage != null) {
-      return super.newBlobInput(
-          compressor, digest, offset, deadlineAfter, deadlineAfterUnits, requestMetadata);
-    }
-    return remoteInputStreamFactory.newInput(
-        compressor, digest, offset, deadlineAfter, deadlineAfterUnits, requestMetadata);
-  }
-
-  @Override
-  public boolean isReadOnly() {
-    return contentAddressableStorage != null && super.isReadOnly();
+    return super.findMissingBlobs(blobDigests, digestFunction, requestMetadata);
   }
 
   @Override
@@ -1756,11 +983,7 @@ public class ServerInstance extends NodeInstance {
     if (maxEntrySizeBytes > 0 && digest.getSize() > maxEntrySizeBytes) {
       throw new EntryLimitException(digest.getSize(), maxEntrySizeBytes);
     }
-    if (contentAddressableStorage != null) {
-      return super.getBlobWrite(compressor, digest, uuid, requestMetadata);
-    }
-    // FIXME small blob write to proto cache
-    return writes.get(compressor, digest, uuid, requestMetadata);
+    return super.getBlobWrite(compressor, digest, uuid, requestMetadata);
   }
 
   protected int getTreeDefaultPageSize() {
@@ -1970,10 +1193,6 @@ public class ServerInstance extends NodeInstance {
         };
 
     return toListenableFuture(digestToActionCache.get(actionBlobDigest, getCallback));
-  }
-
-  private void removeMalfunctioningWorker(String worker, Throwable t, String context) {
-    Util.removeMalfunctioningWorker(backplane, worker, t, context, workerStubs);
   }
 
   @Override
@@ -3209,20 +2428,7 @@ public class ServerInstance extends NodeInstance {
   }
 
   ListenableFuture<Void> watchExecution(Operation execution, ActionResultWatcher watcher) {
-    // The local backplane registers the watcher and delivers its current snapshot atomically.
-    if (contentAddressableStorage != null && !execution.getDone()) {
-      return backplane.watchExecution(execution.getName(), watcher);
-    }
-    try {
-      watcher.observe(execution);
-    } catch (Exception e) {
-      return immediateFailedFuture(e);
-    }
-    if (execution.getDone()) {
-      return immediateFuture(null);
-    }
-
-    return backplane.watchExecution(execution.getName(), watcher);
+    return backplane.watchExecution(execution, watcher);
   }
 
   @Override
@@ -3638,14 +2844,16 @@ public class ServerInstance extends NodeInstance {
   @Override
   protected ExecutionCapabilities getExecutionCapabilities() {
     ExecutionCapabilities capabilities = super.getExecutionCapabilities();
-    return contentAddressableStorage == null
+    return backplane.supportsExecutionPriority()
         ? capabilities
         : capabilities.toBuilder().clearExecutionPriorityCapabilities().build();
   }
 
   @Override
   public ListenableFuture<WorkerProfileMessage> getWorkerProfile(String name) {
-    return workerStub(name).getWorkerProfile(name);
+    return ownsBackplane
+        ? WorkerStubs.get(workerStubs, name).getWorkerProfile(name)
+        : immediateFailedFuture(Status.UNIMPLEMENTED.asException());
   }
 
   @Override
@@ -3751,157 +2959,5 @@ public class ServerInstance extends NodeInstance {
       throws IOException {
     // TODO maybe track per server instance as well
     backplane.incrementRequestCounters(actionId, toolInvocationId, actionMnemonic, targetId);
-  }
-
-  private void splitBlobOnWorker(
-      build.buildfarm.v1test.Digest blobDigest,
-      ChunkingFunction.Value chunkingFunction,
-      Deque<String> workers,
-      StreamObserver<Digest> digestObserver,
-      RequestMetadata requestMetadata) {
-    String worker = workers.removeFirst();
-    workerStub(worker)
-        .splitBlob(
-            blobDigest,
-            chunkingFunction,
-            new StreamObserver<Digest>() {
-              @Override
-              public void onNext(Digest digest) {
-                digestObserver.onNext(digest);
-              }
-
-              @Override
-              public void onError(Throwable t) {
-                Status status = Status.fromThrowable(t);
-                if (status.getCode() == Code.UNAVAILABLE) {
-                  removeMalfunctioningWorker(
-                      worker, t, "splitBlob(" + DigestUtil.toString(blobDigest) + ")");
-                } else if (status.getCode() == Code.NOT_FOUND) {
-                  casMissCounter.inc();
-                  log.log(
-                      configs.getServer().isEnsureOutputsPresent() ? Level.WARNING : Level.FINER,
-                      worker + " did not contain " + DigestUtil.toString(blobDigest));
-                  // ignore this, the worker will update the backplane eventually
-                } else if (status.getCode() != Code.DEADLINE_EXCEEDED
-                    && SHARD_IS_RETRIABLE.test(status)) {
-                  // SPECIAL splitBlob - we may want to increase the timeout for this - we have a
-                  // potentially variable amount of processing to do here
-
-                  // why not, always
-                  workers.addLast(worker);
-                } else {
-                  log.log(
-                      Level.WARNING,
-                      format(
-                          "%s: splitBlob(%s) on worker %s",
-                          status.getCode().name(), DigestUtil.toString(blobDigest), worker));
-                  digestObserver.onError(t);
-                  return;
-                }
-
-                // in failover, above is mostly boilerplate
-                if (workers.isEmpty()) {
-                  digestObserver.onError(Status.NOT_FOUND.asException());
-                  return;
-                }
-
-                try {
-                  splitBlobOnWorker(
-                      blobDigest, chunkingFunction, workers, digestObserver, requestMetadata);
-                } catch (Exception e) {
-                  digestObserver.onError(e);
-                }
-              }
-
-              @Override
-              public void onCompleted() {
-                digestObserver.onCompleted();
-              }
-            },
-            requestMetadata);
-  }
-
-  private ListenableFuture<List<String>> blobDigestWorkers(
-      build.buildfarm.v1test.Digest blobDigest) {
-    /* snip this below into something sensible */
-    List<String> workersList;
-    Set<String> workerSet;
-    Set<String> locationSet;
-    try {
-      // this needs to be async'd
-      workerSet =
-          backplane.getStorageWorkers().stream()
-              .map(w -> w.getEndpoint())
-              .collect(Collectors.toSet());
-      locationSet = backplane.getBlobLocationSet(blobDigest);
-      workersList = new ArrayList<>(Sets.intersection(locationSet, workerSet));
-    } catch (IOException e) {
-      return immediateFailedFuture(e);
-    }
-    if (!workersList.isEmpty()) {
-      return immediateFuture(workersList);
-    }
-
-    log.log(
-        Level.FINER,
-        format(
-            "worker list was initially empty for %s, attempting to correct",
-            DigestUtil.toString(blobDigest)));
-    return transform(
-        correctMissingBlob(
-            backplane,
-            workerSet,
-            locationSet,
-            this::workerStub,
-            blobDigest,
-            directExecutor(),
-            RequestMetadata.getDefaultInstance()),
-        foundOnWorkers -> {
-          log.log(
-              Level.FINER,
-              format(
-                  "worker list was corrected for %s to be %s",
-                  DigestUtil.toString(blobDigest), foundOnWorkers.toString()));
-          Iterables.addAll(workersList, foundOnWorkers);
-          return workersList;
-        },
-        directExecutor());
-  }
-
-  @Override
-  public void splitBlob(
-      build.buildfarm.v1test.Digest blobDigest,
-      ChunkingFunction.Value chunkingFunction,
-      StreamObserver<Digest> digestObserver,
-      RequestMetadata requestMetadata) {
-    if (contentAddressableStorage != null) {
-      super.splitBlob(blobDigest, chunkingFunction, digestObserver, requestMetadata);
-      return;
-    }
-    // try to land this request on a shard with the digest
-    Context ctx = Context.current();
-    addCallback(
-        blobDigestWorkers(blobDigest),
-        new WorkersCallback(rand) {
-          void request(Deque<String> workers) {
-            try {
-              splitBlobOnWorker(
-                  blobDigest, chunkingFunction, workers, digestObserver, requestMetadata);
-            } catch (Exception e) {
-              onFailure(e);
-            }
-          }
-
-          @Override
-          public void onQueue(Deque<String> workers) {
-            ctx.run(() -> request(workers));
-          }
-
-          @Override
-          public void onFailure(Throwable t) {
-            digestObserver.onError(t);
-          }
-        },
-        directExecutor());
   }
 }

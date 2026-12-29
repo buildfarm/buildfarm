@@ -33,6 +33,7 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.mockito.AdditionalAnswers.answer;
 import static org.mockito.ArgumentMatchers.anyIterable;
 import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.any;
@@ -163,6 +164,9 @@ public class ServerInstanceTest {
   @Before
   public void setUp() throws IOException, InterruptedException {
     MockitoAnnotations.initMocks(this);
+    when(mockBackplane.watchExecution(any(Operation.class), any(Watcher.class)))
+        .thenCallRealMethod();
+    when(mockBackplane.supportsExecutionPriority()).thenCallRealMethod();
     blobDigests = Maps.newHashMap();
     ActionCache actionCache = new ShardActionCache(10, mockBackplane, newDirectExecutorService());
     instance =
@@ -195,6 +199,7 @@ public class ServerInstanceTest {
   @Test
   public void localSchedulerReadsBlobsWithoutTransportCallbacks() throws Exception {
     ContentAddressableStorage storage = mock(ContentAddressableStorage.class);
+    when(storage.getFuture(any(), any(), anyLong(), any())).thenCallRealMethod();
     ByteString content = ByteString.copyFromUtf8("local CAS data");
     build.buildfarm.v1test.Digest digest = DIGEST_UTIL.compute(content);
     when(storage.newInput(Compressor.Value.IDENTITY, digest, 0))
