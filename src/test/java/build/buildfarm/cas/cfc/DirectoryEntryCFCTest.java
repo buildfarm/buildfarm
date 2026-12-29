@@ -58,6 +58,7 @@ import java.nio.file.FileStore;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.Map;
 import java.util.UUID;
@@ -143,11 +144,14 @@ class DirectoryEntryCFCTest {
     fileCache.initializeRootDirectory();
     // Force a known block size so tests are hermetic and don't depend on the host filesystem.
     fileCache.setBlockSizeForTesting(4096);
+    // Phase 2.1: start the evictor so eviction-triggering operations work in the fixture.
+    fileCache.evictorForTesting().start();
   }
 
   @After
   public void tearDown() throws IOException, InterruptedException {
     FileStore fileStore = Files.getFileStore(root);
+    fileCache.evictorForTesting().stop();
     if (!shutdownAndAwaitTermination(putService, 1, SECONDS)) {
       throw new RuntimeException("could not shut down put service");
     }
@@ -158,16 +162,12 @@ class DirectoryEntryCFCTest {
   }
 
   private void evictDirectory(Digest digest) throws IOException, InterruptedException {
-    ListenableFuture<Entry> discharge;
-    fileCache.lruLock.lock();
-    try {
-      Entry entry = storage.remove(fileCache.getDirectoryKey(digest));
-      discharge = fileCache.dischargeEntryFuture(entry, expireService);
-    } finally {
-      fileCache.lruLock.unlock();
-    }
-    getInterruptiblyOrIOException(discharge);
-    Directories.remove(fileCache.getDirectoryPath(digest), Files.getFileStore(root));
+    String key = fileCache.getDirectoryKey(digest);
+    Evictor evictor = fileCache.evictorForTesting();
+    evictor.offerStaleEntry(storage.get(key));
+    assertThat(evictor.awaitQuiescence(Duration.ofSeconds(5))).isTrue();
+    assertThat(storage).doesNotContainKey(key);
+    assertThat(Files.exists(fileCache.getDirectoryPath(digest))).isFalse();
   }
 
   @Test
@@ -570,7 +570,8 @@ class DirectoryEntryCFCTest {
     // platform-specific atomic directory renames, which is unrelated to charge/discharge symmetry
     // and is not supported by the macOS CI sandbox for these read-only directory entries.
     for (Entry entry : storage.values()) {
-      fileCache.discharge(entry.key, entry.size);
+      long diskSize = CASFileCache.estimateSizeOnDisk(entry.size, fileCache.blockSize, false);
+      fileCache.evictorForTesting().discharge(diskSize);
     }
 
     assertThat(fileCache.size()).isEqualTo(0);

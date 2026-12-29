@@ -26,9 +26,15 @@ import java.util.Iterator;
 import java.util.NoSuchElementException;
 
 class TextLRUDB implements LRUDB {
-  private final FileStoreMover fileStoreMover;
+  private volatile FileStoreMover fileStoreMover;
+
+  TextLRUDB() {}
 
   TextLRUDB(FileStoreMover fileStoreMover) {
+    this.fileStoreMover = fileStoreMover;
+  }
+
+  void setFileStoreMover(FileStoreMover fileStoreMover) {
     this.fileStoreMover = fileStoreMover;
   }
 
@@ -81,7 +87,11 @@ class TextLRUDB implements LRUDB {
 
   @Override
   public void save(Iterator<SizeEntry> entries, Path path) throws IOException {
-    try (AtomicFileWriter writer = new AtomicFileWriter(path, fileStoreMover)) {
+    FileStoreMover mover = fileStoreMover;
+    if (mover == null) {
+      return;
+    }
+    try (AtomicFileWriter writer = new AtomicFileWriter(path, mover)) {
       while (entries.hasNext()) {
         SizeEntry entry = entries.next();
         writer.write(format("%s,%d\n", entry.key(), entry.size()));
