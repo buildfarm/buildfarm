@@ -164,6 +164,7 @@ maven.install(
         "org.apache.tomcat:annotations-api:6.0.53",
         "org.bouncycastle:bcprov-jdk15on:1.70",
         "org.checkerframework:checker-qual:4.5.0",
+        "org.jctools:jctools-core-jdk11:4.0.6",
         "org.jetbrains:annotations:26.1.0",
         "org.jspecify:jspecify:1.0.1",
         "org.mockito:mockito-core:5.25.0",
@@ -211,6 +212,10 @@ maven.install(
         "io.grpc:grpc-inprocess:" + GRPC_MAVEN_VERSION,
         "io.grpc:grpc-testing:" + GRPC_MAVEN_VERSION,
         "junit:junit:4.13.2",
+        # JOL inspects object layout via sun.misc.Unsafe; confined to test targets so no production
+        # code path loads it (JEP 471 would otherwise warn on a future JDK). Used by the EvictorShard
+        # cache-line padding regression test.
+        "org.openjdk.jol:jol-core:0.17",
     ]]
 ]
 
