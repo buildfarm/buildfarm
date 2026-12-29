@@ -103,6 +103,84 @@ public class DirectoryEntryCFC extends CASFileCache {
         externalInputStreamFactory);
   }
 
+  public DirectoryEntryCFC(
+      Path root,
+      long maxSizeInBytes,
+      long maxEntrySizeInBytes,
+      int hexBucketLevels,
+      ExecutorService expireService,
+      Executor accessRecorder,
+      ConcurrentMap<String, Entry> storage,
+      FixedBufferPool zstdBufferPool,
+      Consumer<Digest> onPut,
+      Consumer<Iterable<Digest>> onExpire,
+      @Nullable ContentAddressableStorage delegate,
+      boolean delegateSkipLoad,
+      InputStreamFactory externalInputStreamFactory,
+      long lowBytes,
+      long wakeBudgetNanos,
+      long idleHeartbeatNanos,
+      java.time.Clock clock) {
+    super(
+        root,
+        maxSizeInBytes,
+        maxEntrySizeInBytes,
+        hexBucketLevels,
+        expireService,
+        accessRecorder,
+        storage,
+        zstdBufferPool,
+        onPut,
+        onExpire,
+        delegate,
+        delegateSkipLoad,
+        externalInputStreamFactory,
+        lowBytes,
+        wakeBudgetNanos,
+        idleHeartbeatNanos,
+        clock);
+  }
+
+  public DirectoryEntryCFC(
+      Path root,
+      long maxSizeInBytes,
+      long maxEntrySizeInBytes,
+      int hexBucketLevels,
+      ExecutorService expireService,
+      Executor accessRecorder,
+      ConcurrentMap<String, Entry> storage,
+      FixedBufferPool zstdBufferPool,
+      Consumer<Digest> onPut,
+      Consumer<Iterable<Digest>> onExpire,
+      @Nullable ContentAddressableStorage delegate,
+      boolean delegateSkipLoad,
+      InputStreamFactory externalInputStreamFactory,
+      long lowBytes,
+      long wakeBudgetNanos,
+      long idleHeartbeatNanos,
+      java.time.Clock clock,
+      int shardCount) {
+    super(
+        root,
+        maxSizeInBytes,
+        maxEntrySizeInBytes,
+        hexBucketLevels,
+        expireService,
+        accessRecorder,
+        storage,
+        zstdBufferPool,
+        onPut,
+        onExpire,
+        delegate,
+        delegateSkipLoad,
+        externalInputStreamFactory,
+        lowBytes,
+        wakeBudgetNanos,
+        idleHeartbeatNanos,
+        clock,
+        shardCount);
+  }
+
   private void computeDirectory(Path path, ImmutableList.Builder<Path> invalidDirectories) {
     String key = path.getFileName().toString();
     try {
@@ -126,19 +204,29 @@ public class DirectoryEntryCFC extends CASFileCache {
               return FileVisitResult.CONTINUE;
             }
           });
-      Entry e = new Entry(key, blobSizeInBytes.get(), Deadline.after(10, HOURS));
-      // this is now a little gross
-      if (sizeInBytes + e.size > maxSizeInBytes || e.size > maxEntrySizeInBytes || e.size == 0) {
+      Entry e = Entry.orphan(key, blobSizeInBytes.get(), Deadline.after(10, HOURS));
+      // Block-align e.size the same way charge() does so the admission check tests the bytes
+      // actually reserved below (estimateSizeOnDisk), not the raw aggregate — otherwise a
+      // directory could be admitted whose charged cost slightly exceeds the cap.
+      long diskSize = estimateSizeOnDisk(e.size, blockSize, /* isHardlink= */ false);
+      if (e.size > maxEntrySizeInBytes || e.size == 0 || !tryReserveStartupBytes(key, diskSize)) {
         synchronized (invalidDirectories) {
           invalidDirectories.add(path);
         }
       } else {
-        storage.put(key, e);
-        synchronized (this) {
-          if (e.decrementReference(header)) {
-            unreferencedEntryCount++;
+        boolean admitted = false;
+        try {
+          storage.put(key, e);
+          // Startup runs before the evictor threads start, so the per-shard LRU lists are not yet
+          // under their single-writer contract. linkAtStartup routes this _dir entry to its owning
+          // shard and links it under that shard's header lock (serializing concurrent scan
+          // threads).
+          casShards.linkAtStartup(e, diskSize);
+          admitted = true;
+        } finally {
+          if (!admitted) {
+            releaseStartupBytes(key, diskSize);
           }
-          sizeInBytes += estimateSizeOnDisk(e.size, blockSize, /* isHardlink= */ false);
         }
       }
     } catch (Exception e) {
@@ -427,7 +515,7 @@ public class DirectoryEntryCFC extends CASFileCache {
   }
 
   @Override
-  public synchronized void decrementReferences(
+  public void decrementReferences(
       Iterable<String> inputFiles,
       Iterable<build.bazel.remote.execution.v2.Digest> inputDirectories,
       DigestFunction.Value digestFunction)
@@ -436,25 +524,17 @@ public class DirectoryEntryCFC extends CASFileCache {
         Iterables.transform(
             inputDirectories,
             digest -> getDirectoryKey(DigestUtil.fromDigest(digest, digestFunction)));
-    // decrement references and notify if any dropped to 0
-    // insert after the last 0-reference count entry in list
-    inputFiles = Iterables.concat(inputFiles, directoryDigests);
-    if (decrementInputReferences(inputFiles) > 0) {
-      notify();
-    }
-    // this is very funky as is, it smells like something we should elevate to parent
-    // even funkier with the synchronized requirement
+    decrementInputReferences(Iterables.concat(inputFiles, directoryDigests));
   }
 
   @Override
-  protected synchronized List<ListenableFuture<Void>> unlinkAndExpireDirectories(
+  protected List<ListenableFuture<Void>> unlinkAndExpireDirectories(
       Entry entry, ExecutorService service) {
-    entry.unlink();
-    unreferencedEntryCount--;
-    if (entry.referenceCount != 0) {
+    // The evictor has already detached this entry from the LRU before calling. No
+    // directory-table state to drain (DirectoryEntryCFC uses inline trees).
+    if (entry.refCount() != 0) {
       log.log(Level.SEVERE, "removed referenced entry " + entry.key);
     }
-    // we have no expiration that can be triggered by an entry
     return ImmutableList.of(immediateFuture(null));
   }
 }
