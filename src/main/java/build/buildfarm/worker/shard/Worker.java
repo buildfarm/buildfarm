@@ -54,6 +54,7 @@ import build.buildfarm.common.EmptyInputStreamFactory;
 import build.buildfarm.common.FailoverInputStreamFactory;
 import build.buildfarm.common.InputStreamFactory;
 import build.buildfarm.common.LoggingMain;
+import build.buildfarm.common.Size;
 import build.buildfarm.common.ZstdDecompressingOutputStream.FixedBufferPool;
 import build.buildfarm.common.ZstdDecompressingOutputStream.ZstdFixedBufferPool;
 import build.buildfarm.common.config.AC;
@@ -608,10 +609,11 @@ public final class Worker extends LoggingMain {
       InputStreamFactory externalInputStreamFactory) {
     long maxSizeBytes = cas.getMaxSizeBytes();
     long lowBytes = computeLowBytes(cas, maxSizeBytes);
-    // Convert operator-facing millis to nanos at the boundary; the Evictor API is nanos-based
+    // Convert operator-facing millis to nanos at the boundary; the EvictorShard API is nanos-based
     // for precision and to align with System.nanoTime, but YAML operators reason in ms.
     long wakeBudgetNanos = TimeUnit.MILLISECONDS.toNanos(cas.getEvictorWakeBudgetMillis());
     long heartbeatNanos = TimeUnit.MILLISECONDS.toNanos(cas.getEvictorIdleHeartbeatMillis());
+    int shardCount = computeEvictorShards(cas, maxEntrySizeInBytes, maxSizeBytes);
     if (configs.getWorker().isLegacyDirectoryFileCache()) {
       return new LegacyDirectoryCFC(
           root,
@@ -633,7 +635,8 @@ public final class Worker extends LoggingMain {
           lowBytes,
           wakeBudgetNanos,
           heartbeatNanos,
-          Clock.systemUTC());
+          Clock.systemUTC(),
+          shardCount);
     }
     return new DirectoryEntryCFC(
         root,
@@ -652,7 +655,55 @@ public final class Worker extends LoggingMain {
         lowBytes,
         wakeBudgetNanos,
         heartbeatNanos,
-        Clock.systemUTC());
+        Clock.systemUTC(),
+        shardCount);
+  }
+
+  /**
+   * Resolve the evictor shard count: the operator-set {@code cas.evictorShards}, or — when that is
+   * the 0 sentinel — the role-aware auto-derive from vCPU. A combined-role worker (execution + cas)
+   * uses the exec formula because threads are the more brittle resource when doing both jobs. An
+   * explicit value above the vCPU count is honored but logged WARN, since more shards than cores
+   * yields diminishing eviction parallelism for the extra thread footprint. Both explicit and
+   * auto-derived values are clamped to a power of two that lets each shard hold the configured
+   * maximum entry size within the global cache cap, so a bad value never crashes the constructor.
+   */
+  static int computeEvictorShards(Cas cas, long maxEntrySizeInBytes, long maxSizeBytes) {
+    int vCpu = Runtime.getRuntime().availableProcessors();
+    int explicit = cas.getEvictorShards();
+    if (explicit > 0) {
+      if (explicit > vCpu) {
+        log.warning(
+            String.format(
+                "cas.evictorShards=%d exceeds available processors (%d); using it anyway",
+                explicit, vCpu));
+      }
+      // Clamp to a power of two within the entry-size bound so an operator typo can't crash the
+      // CASFileCache/CasShards constructor; defense-in-depth behind BuildfarmConfigs validation.
+      int maxByEntry = Size.maxShardCountForEntrySize(maxSizeBytes, maxEntrySizeInBytes);
+      int explicitClamped =
+          Math.max(1, Math.min(Integer.highestOneBit(explicit), Integer.highestOneBit(maxByEntry)));
+      if (explicitClamped != explicit) {
+        log.warning(
+            String.format(
+                "cas.evictorShards=%d is not a usable shard count (must be a power of two and let"
+                    + " each shard hold maxEntrySizeBytes=%d within maxSizeBytes=%d); using %d",
+                explicit, maxEntrySizeInBytes, maxSizeBytes, explicitClamped));
+      }
+      return explicitClamped;
+    }
+    boolean executionRole = configs.getWorker().getCapabilities().isExecution();
+    int derived = CASFileCache.deriveEvictorShardCount(vCpu, executionRole);
+    int maxByEntry = Size.maxShardCountForEntrySize(maxSizeBytes, maxEntrySizeInBytes);
+    int clamped = Math.min(derived, Integer.highestOneBit(maxByEntry));
+    if (clamped < derived) {
+      log.info(
+          String.format(
+              "auto-derived cas.evictorShards=%d clamped to %d so each shard can hold"
+                  + " maxEntrySizeBytes=%d within maxSizeBytes=%d",
+              derived, clamped, maxEntrySizeInBytes, maxSizeBytes));
+    }
+    return Math.max(1, clamped);
   }
 
   /**

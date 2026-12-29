@@ -95,6 +95,7 @@
     "org.mockito:mockito-core": 2031228378,
     "org.openjdk.jmh:jmh-core": 983716932,
     "org.openjdk.jmh:jmh-generator-annprocess": -1162360421,
+    "org.openjdk.jol:jol-core": -1730228396,
     "org.projectlombok:lombok": 801552971,
     "org.slf4j:slf4j-simple": -917181919,
     "org.threeten:threetenbp": -801666435,
@@ -281,6 +282,7 @@
     "org.mockito:mockito-core": -76214985,
     "org.openjdk.jmh:jmh-core": 1935023029,
     "org.openjdk.jmh:jmh-generator-annprocess": -1569033546,
+    "org.openjdk.jol:jol-core": 380547236,
     "org.ow2.asm:asm": 544578843,
     "org.ow2.asm:asm-analysis": 2113619877,
     "org.ow2.asm:asm-commons": -836879693,
@@ -1347,6 +1349,12 @@
         "jar": "6a5604b5b804e0daca1145df1077609321687734a8b49387e49f10557c186c77"
       },
       "version": "1.37"
+    },
+    "org.openjdk.jol:jol-core": {
+      "shasums": {
+        "jar": "bd73d9ad265d8478ccde06130200877f3a4f0a6e2d44e7fb8cbb2e6f4104cbdc"
+      },
+      "version": "0.17"
     },
     "org.ow2.asm:asm": {
       "shasums": {
@@ -4330,6 +4338,15 @@
       "org.openjdk.jmh.generators",
       "org.openjdk.jmh.generators.annotations"
     ],
+    "org.openjdk.jol:jol-core": [
+      "org.openjdk.jol.datamodel",
+      "org.openjdk.jol.heap",
+      "org.openjdk.jol.info",
+      "org.openjdk.jol.layouters",
+      "org.openjdk.jol.util",
+      "org.openjdk.jol.vm",
+      "org.openjdk.jol.vm.sa"
+    ],
     "org.ow2.asm:asm": [
       "org.objectweb.asm",
       "org.objectweb.asm.signature"
@@ -4648,6 +4665,7 @@
       "org.mockito:mockito-core",
       "org.openjdk.jmh:jmh-core",
       "org.openjdk.jmh:jmh-generator-annprocess",
+      "org.openjdk.jol:jol-core",
       "org.ow2.asm:asm",
       "org.ow2.asm:asm-analysis",
       "org.ow2.asm:asm-commons",

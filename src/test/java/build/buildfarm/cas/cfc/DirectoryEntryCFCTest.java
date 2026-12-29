@@ -163,7 +163,7 @@ class DirectoryEntryCFCTest {
 
   private void evictDirectory(Digest digest) throws IOException, InterruptedException {
     String key = fileCache.getDirectoryKey(digest);
-    Evictor evictor = fileCache.evictorForTesting();
+    EvictorShard evictor = fileCache.casShardsForTesting().shardFor(key);
     evictor.offerStaleEntry(storage.get(key));
     assertThat(evictor.awaitQuiescence(Duration.ofSeconds(5))).isTrue();
     assertThat(storage).doesNotContainKey(key);
@@ -571,7 +571,7 @@ class DirectoryEntryCFCTest {
     // and is not supported by the macOS CI sandbox for these read-only directory entries.
     for (Entry entry : storage.values()) {
       long diskSize = CASFileCache.estimateSizeOnDisk(entry.size, fileCache.blockSize, false);
-      fileCache.evictorForTesting().discharge(diskSize);
+      fileCache.casShardsForTesting().discharge(entry.key, diskSize);
     }
 
     assertThat(fileCache.size()).isEqualTo(0);
