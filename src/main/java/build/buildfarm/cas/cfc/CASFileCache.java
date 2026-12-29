@@ -131,6 +131,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.Stack;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
@@ -293,6 +294,12 @@ public abstract class CASFileCache implements ContentAddressableStorage {
   private State state = new State();
 
   private Thread prometheusMetricsThread;
+
+  // Directory reconstruction requires the standalone scan's inode index to be complete.
+  protected volatile boolean standaloneScanComplete;
+
+  // Temporary inode index used to reconstruct hardlink pins during startup.
+  private ConcurrentMap<Object, Entry> startupFileKeys = new ConcurrentHashMap<>();
 
   public long size() {
     return casShards.globalTotalBytes();
@@ -1442,7 +1449,10 @@ public abstract class CASFileCache implements ContentAddressableStorage {
               if (out != null) {
                 out.cancel();
                 out = null;
+              } else {
+                Files.deleteIfExists(getWritePath());
               }
+              fileCommittedSize = 0;
             } catch (IOException e) {
               log.log(
                   Level.SEVERE,
@@ -1457,6 +1467,12 @@ public abstract class CASFileCache implements ContentAddressableStorage {
               }
               isReset = true;
             }
+          }
+
+          private Path getWritePath() {
+            String blobKey = getKey(key.getDigest(), false);
+            return getPath(key.getDigest(), blobKey)
+                .resolveSibling(blobKey + "." + key.getIdentifier());
           }
 
           @Override
@@ -1479,11 +1495,8 @@ public abstract class CASFileCache implements ContentAddressableStorage {
             if (out == null) {
               if (fileCommittedSize < 0) {
                 // we need to cache this from disk until an out stream is acquired
-                String blobKey = getKey(key.getDigest(), false);
-                Path blobKeyPath = getPath(key.getDigest(), blobKey);
                 try {
-                  fileCommittedSize =
-                      Files.size(blobKeyPath.resolveSibling(blobKey + "." + key.getIdentifier()));
+                  fileCommittedSize = Files.size(getWritePath());
                 } catch (IOException e) {
                   fileCommittedSize = 0;
                 }
@@ -1555,11 +1568,18 @@ public abstract class CASFileCache implements ContentAddressableStorage {
               }
               throw new WriteCompleteException();
             }
+            long committedSize = getCommittedSize();
+            if (offset == 0 && committedSize == key.getDigest().getSize()) {
+              if (!future.isDone()) {
+                log.log(Level.WARNING, format("%s committed but has not completed future", key));
+                future.set(committedSize);
+              }
+              throw new WriteCompleteException();
+            }
             checkState(
-                getCommittedSize() == offset,
+                committedSize == offset,
                 format(
-                    "cannot position stream to %d, committed_size is %d",
-                    offset, getCommittedSize()));
+                    "cannot position stream to %d, committed_size is %d", offset, committedSize));
             SettableFuture<Void> outClosedFuture = SettableFuture.create();
             Digest digest = key.getDigest();
             UniqueWriteOutputStream uniqueOut =
@@ -1888,7 +1908,13 @@ public abstract class CASFileCache implements ContentAddressableStorage {
 
     // Phase 2: Compute
     // recursively construct all directory structures.
-    List<Path> invalidDirectories = computeDirectories(scan);
+    List<Path> invalidDirectories;
+    try {
+      invalidDirectories = computeDirectories(scan);
+    } finally {
+      scan.fileKeys().clear();
+      startupFileKeys = new ConcurrentHashMap<>();
+    }
     logComputeDirectoriesResults(invalidDirectories);
     deleteInvalidFileContent("invalid directories", invalidDirectories, removeDirectoryService);
 
@@ -1897,7 +1923,9 @@ public abstract class CASFileCache implements ContentAddressableStorage {
     // start so the LRU walk has no concurrent writer.
     migrateSnapshotsIfPending();
 
-    return new CacheLoadResults(false, scan, invalidDirectories);
+    CacheScanResults retainedScan =
+        new CacheScanResults(scan.computeDirs(), scan.deleteFiles(), Map.of());
+    return new CacheLoadResults(false, retainedScan, invalidDirectories);
   }
 
   private void deleteInvalidFileContent(
@@ -1969,7 +1997,8 @@ public abstract class CASFileCache implements ContentAddressableStorage {
       Consumer<Digest> onStartPut,
       Set<Path> files,
       ImmutableList.Builder<Path> computeDirs,
-      ImmutableList.Builder<Path> deleteFiles) {
+      ImmutableList.Builder<Path> deleteFiles,
+      boolean requireFileKeysForDirectoryHardlinks) {
     int shardCount = casShards.shardCount();
     List<SnapshotFile> currentNFiles = new ArrayList<>();
     List<SnapshotFile> staleFiles = new ArrayList<>();
@@ -2035,7 +2064,13 @@ public abstract class CASFileCache implements ContentAddressableStorage {
     currentNFiles.sort(Comparator.comparingInt(f -> f.parsed().index()));
     for (SnapshotFile file : currentNFiles) {
       loadSnapshotFile(
-          onStartPut, file.path(), file.parsed().index(), files, computeDirs, deleteFiles);
+          onStartPut,
+          file.path(),
+          file.parsed().index(),
+          files,
+          computeDirs,
+          deleteFiles,
+          requireFileKeysForDirectoryHardlinks);
     }
     // 2. stale-N files, sorted by (N, I) so overlapping keys resolve the same way on every replay.
     staleFiles.sort(
@@ -2043,11 +2078,24 @@ public abstract class CASFileCache implements ContentAddressableStorage {
             .thenComparingInt(f -> f.parsed().index()));
     for (SnapshotFile file : staleFiles) {
       loadSnapshotFile(
-          onStartPut, file.path(), /* expectedIndex= */ -1, files, computeDirs, deleteFiles);
+          onStartPut,
+          file.path(),
+          /* expectedIndex= */ -1,
+          files,
+          computeDirs,
+          deleteFiles,
+          requireFileKeysForDirectoryHardlinks);
     }
     // 3. legacy single-file snapshot.
     if (legacyFile != null) {
-      loadSnapshotFile(onStartPut, legacyFile, -1, files, computeDirs, deleteFiles);
+      loadSnapshotFile(
+          onStartPut,
+          legacyFile,
+          -1,
+          files,
+          computeDirs,
+          deleteFiles,
+          requireFileKeysForDirectoryHardlinks);
     }
 
     // Schedule the migration rewrite when any non-current-N snapshot was present.
@@ -2079,7 +2127,8 @@ public abstract class CASFileCache implements ContentAddressableStorage {
       int expectedIndex,
       Set<Path> files,
       ImmutableList.Builder<Path> computeDirs,
-      ImmutableList.Builder<Path> deleteFiles) {
+      ImmutableList.Builder<Path> deleteFiles,
+      boolean requireFileKeysForDirectoryHardlinks) {
     try (BufferedReader br = Files.newBufferedReader(file)) {
       for (SizeEntry entry : db.entries(br)) {
         String key = entry.key();
@@ -2102,7 +2151,20 @@ public abstract class CASFileCache implements ContentAddressableStorage {
         Path path = entryPathStrategy.getPath(digest, key);
         if (key.endsWith("_dir")) {
           if (files.remove(path)) {
-            processRootFile(onStartPut, path, entry, computeDirs, deleteFiles);
+            processRootFile(onStartPut, path, entry, /* fileKey= */ null, computeDirs, deleteFiles);
+          }
+          continue;
+        }
+        if (requireFileKeysForDirectoryHardlinks) {
+          if (files.remove(path)) {
+            FileStatus stat = stat(path, false, fileStore);
+            processRootFile(
+                onStartPut,
+                path,
+                new SizeEntry(key, stat.getSize()),
+                stat.fileKey(),
+                computeDirs,
+                deleteFiles);
           }
           continue;
         }
@@ -2120,7 +2182,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
         }
         boolean admitted = false;
         try {
-          admitFileAtStartup(onStartPut, fastPath.fileEntryKey(), diskSize);
+          admitFileAtStartup(onStartPut, fastPath.fileEntryKey(), diskSize, /* fileKey= */ null);
           admitted = true;
         } finally {
           if (!admitted) {
@@ -2203,11 +2265,17 @@ public abstract class CASFileCache implements ContentAddressableStorage {
   }
 
   private void admitFileAtStartup(
-      Consumer<Digest> onStartPut, FileEntryKey fileEntryKey, long diskSize) {
+      Consumer<Digest> onStartPut,
+      FileEntryKey fileEntryKey,
+      long diskSize,
+      @Nullable Object fileKey) {
     String key = fileEntryKey.key();
     Entry e = Entry.orphan(key, fileEntryKey.size(), Deadline.after(10, SECONDS));
     checkState(storage.put(e.key, e) == null, key);
     onStartPut.accept(fileEntryKey.digest());
+    if (fileKey != null) {
+      startupFileKeys.put(fileKey, e);
+    }
     // Startup runs before the evictor threads start, so the per-shard LRU lists are not yet
     // under their single-writer contract. linkAtStartup routes the entry to its owning shard,
     // links it onto that shard's header under the shard's own lock (the parallel scan pool
@@ -2220,6 +2288,8 @@ public abstract class CASFileCache implements ContentAddressableStorage {
     // create thread pool
     ExecutorService pool = BuildfarmExecutors.getScanCachePool();
     casShards.resetStartupAdmission();
+    standaloneScanComplete = false;
+    startupFileKeys = new ConcurrentHashMap<>();
 
     // collect keys from cache root.
     ImmutableList.Builder<Path> computeDirsBuilder = new ImmutableList.Builder<>();
@@ -2241,17 +2311,19 @@ public abstract class CASFileCache implements ContentAddressableStorage {
       }
     }
 
-    // Sweep any orphan _removed files left behind by JVM crashes between
-    // safeStorageRemoval's rename and the async Files.delete actually running. The basename
-    // ends in "_removed" — no parseFileEntryKey path ever sees this suffix.
+    // Existing directory trees require inode-aware scanning; also reclaim crash orphans.
     Set<Path> orphansToDelete = null;
+    boolean requireFileKeysForDirectoryHardlinks = false;
     for (Path file : files) {
-      if (file.getFileName().toString().endsWith("_removed")) {
+      String basename = file.getFileName().toString();
+      if (basename.endsWith("_removed")) {
         if (orphansToDelete == null) {
           orphansToDelete = new HashSet<>();
         }
         orphansToDelete.add(file);
         deleteFilesBuilder.add(file);
+      } else if (basename.endsWith("_dir")) {
+        requireFileKeysForDirectoryHardlinks = true;
       }
     }
     if (orphansToDelete != null) {
@@ -2263,7 +2335,12 @@ public abstract class CASFileCache implements ContentAddressableStorage {
               orphansToDelete.size()));
     }
 
-    loadSnapshots(onStartPut, files, computeDirsBuilder, deleteFilesBuilder);
+    loadSnapshots(
+        onStartPut,
+        files,
+        computeDirsBuilder,
+        deleteFilesBuilder,
+        requireFileKeysForDirectoryHardlinks);
     CacheLoadProgress progress = new CacheLoadProgress("Scanning cache root", files.size());
 
     for (Path file : files) {
@@ -2276,6 +2353,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
                   onStartPut,
                   file,
                   new SizeEntry(basename, stat.getSize()),
+                  stat.fileKey(),
                   computeDirsBuilder,
                   deleteFilesBuilder);
             } catch (Exception e) {
@@ -2288,8 +2366,11 @@ public abstract class CASFileCache implements ContentAddressableStorage {
 
     joinThreads(pool, progress);
 
+    standaloneScanComplete = true;
+
     // log information from scanning cache root.
-    return new CacheScanResults(computeDirsBuilder.build(), deleteFilesBuilder.build(), null);
+    return new CacheScanResults(
+        computeDirsBuilder.build(), deleteFilesBuilder.build(), startupFileKeys);
   }
 
   @SuppressWarnings("SynchronizationOnLocalVariableOrMethodParameter")
@@ -2297,6 +2378,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
       Consumer<Digest> onStartPut,
       Path path,
       SizeEntry entry,
+      @Nullable Object fileKey,
       ImmutableList.Builder<Path> computeDirs,
       ImmutableList.Builder<Path> deleteFiles)
       throws IOException {
@@ -2332,7 +2414,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
           } else {
             boolean admitted = false;
             try {
-              admitFileAtStartup(onStartPut, fileEntryKey, diskSize);
+              admitFileAtStartup(onStartPut, fileEntryKey, diskSize, fileKey);
               admitted = true;
             } finally {
               if (!admitted) {
@@ -2614,7 +2696,8 @@ public abstract class CASFileCache implements ContentAddressableStorage {
   }
 
   interface FileContent {
-    void call(Path filePath, Path cacheFilePath, long size, boolean isExecutable) throws Exception;
+    void call(Path filePath, Path cacheFilePath, Digest digest, long size, boolean isExecutable)
+        throws Exception;
   }
 
   @SuppressWarnings("ConstantConditions")
@@ -2642,7 +2725,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
                 cacheFilePath -> {
                   try {
                     onFileContent.call(
-                        filePath, cacheFilePath.path(), digest.getSize(), isExecutable);
+                        filePath, cacheFilePath.path(), digest, digest.getSize(), isExecutable);
                   } catch (Exception e) {
                     return immediateFailedFuture(e);
                   }
@@ -2747,6 +2830,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
       Path path = pathDirectoryPair.getKey();
       Directory directory = pathDirectoryPair.getValue();
 
+      validateDirectoryEntryNames(path, directory);
       removeFilePath(path);
       Files.createDirectory(path);
       directoryOverhead += estimateDirectorySizeOnDisk(directory, blockSize);
@@ -2772,15 +2856,40 @@ public abstract class CASFileCache implements ContentAddressableStorage {
     return directoryOverhead;
   }
 
-  private void removeFilePath(Path path) throws IOException {
+  private static void validateDirectoryEntryNames(Path path, Directory directory)
+      throws IOException {
+    Set<String> names = new HashSet<>();
+    for (FileNode fileNode : directory.getFilesList()) {
+      checkUniqueDirectoryEntryName(path, names, fileNode.getName());
+    }
+    for (DirectoryNode directoryNode : directory.getDirectoriesList()) {
+      checkUniqueDirectoryEntryName(path, names, directoryNode.getName());
+    }
+    for (SymlinkNode symlinkNode : directory.getSymlinksList()) {
+      checkUniqueDirectoryEntryName(path, names, symlinkNode.getName());
+    }
+  }
+
+  private static void checkUniqueDirectoryEntryName(Path path, Set<String> names, String name)
+      throws IOException {
+    if (!names.add(name)) {
+      throw new IOException(format("duplicate directory entry %s under %s", name, path));
+    }
+  }
+
+  protected void removeFilePath(Path path) throws IOException {
     if (Files.exists(path)) {
       if (Files.isDirectory(path)) {
         log.log(Level.FINER, "removing existing directory " + path + " for fetch");
-        Directories.remove(path, fileStore);
+        removeDirectoryForFetch(path);
       } else {
         Files.delete(path);
       }
     }
+  }
+
+  protected void removeDirectoryForFetch(Path path) throws IOException {
+    Directories.remove(path, fileStore);
   }
 
   private Directory getDirectoryFromDigest(
@@ -3284,54 +3393,84 @@ public abstract class CASFileCache implements ContentAddressableStorage {
         }
 
         Entry entry = new Entry(key, blobSizeInBytes, Deadline.after(10, SECONDS));
+        Path canonicalPath = CASFileCache.this.getPath(actual, key);
 
         Entry existingEntry = null;
         boolean inserted = false;
+        boolean storageOwnsReservation = false;
         try {
-          // acquire the key lock
-          fileStoreMover.move(writePath, CASFileCache.this.getPath(actual, key));
-          existingEntry = safeStorageInsertion(key, entry);
-          inserted = existingEntry == null;
-        } catch (FileAlreadyExistsException e) {
-          log.log(Level.FINER, "file already exists for " + key + ", nonexistent entry will fail");
-        } finally {
-          Files.deleteIfExists(writePath);
-          if (!inserted) {
-            dischargeReservation(key, blobSizeInBytes);
+          try {
+            fileStoreMover.move(writePath, canonicalPath);
+            existingEntry = safeStorageInsertion(key, entry);
+            inserted = existingEntry == null;
+            storageOwnsReservation = inserted;
+          } catch (FileAlreadyExistsException e) {
+            log.log(Level.FINER, "file already exists for " + key);
+          } finally {
+            Files.deleteIfExists(writePath);
           }
-        }
 
-        int attempts = 10;
-        if (!inserted) {
-          while (existingEntry == null && attempts-- != 0) {
-            existingEntry = storage.get(key);
-            try {
-              MILLISECONDS.sleep(10);
-            } catch (InterruptedException intEx) {
-              throw new IOException(intEx);
+          int attempts = 10;
+          if (!inserted) {
+            while (existingEntry == null && attempts-- != 0) {
+              existingEntry = storage.get(key);
+              try {
+                MILLISECONDS.sleep(10);
+              } catch (InterruptedException intEx) {
+                throw new IOException(intEx);
+              }
+            }
+
+            if (existingEntry == null) {
+              verifyCanonicalFileMatches(canonicalPath);
+              existingEntry = safeStorageInsertion(key, entry);
+              inserted = existingEntry == null;
+              storageOwnsReservation = inserted;
+              if (inserted) {
+                log.log(Level.FINER, "adopted existing canonical file for " + key);
+              }
             }
           }
 
-          if (existingEntry == null) {
-            throw new IOException("existing entry did not appear for " + key);
+          if (existingEntry != null) {
+            log.log(Level.FINER, "lost the race to insert " + key);
+            if (!referenceIfExists(key)) {
+              throw new IllegalStateException("storage conflict with existing key for " + key);
+            }
+          } else if (writeWinner.get()) {
+            log.log(Level.FINER, "won the race to insert " + key);
+            try {
+              onInsert.run();
+            } catch (RuntimeException e) {
+              throw new IOException(e);
+            }
+          } else {
+            log.log(Level.FINER, "did not win the race to insert " + key);
+          }
+        } finally {
+          if (!storageOwnsReservation) {
+            dischargeReservation(key, blobSizeInBytes);
           }
         }
+      }
 
-        if (existingEntry != null) {
-          log.log(Level.FINER, "lost the race to insert " + key);
-          if (!referenceIfExists(key)) {
-            // we would lose our accountability and have a presumed reference if we returned
-            throw new IllegalStateException("storage conflict with existing key for " + key);
-          }
-        } else if (writeWinner.get()) {
-          log.log(Level.FINER, "won the race to insert " + key);
-          try {
-            onInsert.run();
-          } catch (RuntimeException e) {
-            throw new IOException(e);
-          }
-        } else {
-          log.log(Level.FINER, "did not win the race to insert " + key);
+      private void verifyCanonicalFileMatches(Path canonicalPath) throws IOException {
+        long existingSize = Files.size(canonicalPath);
+        if (existingSize != blobSizeInBytes) {
+          throw new IOException(
+              format(
+                  "existing file size for %s was %d, expected %d",
+                  key, existingSize, blobSizeInBytes));
+        }
+
+        HashingOutputStream existingHashOut = digestUtil.newHashingOutputStream(nullOutputStream());
+        try (InputStream in = Files.newInputStream(canonicalPath)) {
+          ByteStreams.copy(in, existingHashOut);
+        }
+
+        Digest existingDigest = digestUtil.build(existingHashOut.hash().toString(), existingSize);
+        if (!getKey(existingDigest, isExecutable).equals(key)) {
+          throw new DigestMismatchException(existingDigest, expectedDigest);
         }
       }
     };
@@ -3351,12 +3490,15 @@ public abstract class CASFileCache implements ContentAddressableStorage {
 
     private static final VarHandle REFCOUNT;
     private static final VarHandle STATE;
+    private static final VarHandle CAS_DIRECTORY_HARDLINK_COUNT;
 
     static {
       try {
         MethodHandles.Lookup lookup = MethodHandles.lookup();
         REFCOUNT = lookup.findVarHandle(Entry.class, "refCount", int.class);
         STATE = lookup.findVarHandle(Entry.class, "state", State.class);
+        CAS_DIRECTORY_HARDLINK_COUNT =
+            lookup.findVarHandle(Entry.class, "casDirectoryHardlinkCount", int.class);
       } catch (ReflectiveOperationException e) {
         throw new ExceptionInInitializerError(e);
       }
@@ -3372,6 +3514,10 @@ public abstract class CASFileCache implements ContentAddressableStorage {
 
     @SuppressWarnings("unused")
     volatile State state;
+
+    // Tracks CAS-directory links separately because cleanup identifies sources by inode, not key.
+    @SuppressWarnings("unused")
+    volatile int casDirectoryHardlinkCount;
 
     volatile Deadline existsDeadline;
 
@@ -3412,6 +3558,16 @@ public abstract class CASFileCache implements ContentAddressableStorage {
       return (State) STATE.getVolatile(this);
     }
 
+    /** Returns the number of CAS-directory hardlinks pinning this entry. */
+    public int casDirectoryHardlinkCount() {
+      return (int) CAS_DIRECTORY_HARDLINK_COUNT.getVolatile(this);
+    }
+
+    /** Updates the hardlink count; only {@link CasInodeIndex} should call this. */
+    int getAndAddCasDirectoryHardlinkCount(int delta) {
+      return (int) CAS_DIRECTORY_HARDLINK_COUNT.getAndAdd(this, delta);
+    }
+
     /**
      * True for the no-arg-constructed dummy returned by {@link CASFileCache#getEntry} when the
      * cache is not running (STARTING / STOPPED) and the digest is not in {@code storage}. Real
@@ -3424,7 +3580,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
 
     @VisibleForTesting
     public boolean isEvictable() {
-      return state() == State.LIVE && refCount() == 0;
+      return state() == State.LIVE && refCount() == 0 && casDirectoryHardlinkCount() == 0;
     }
 
     public boolean isLinked() {
@@ -3483,11 +3639,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
       }
     }
 
-    /**
-     * CAS state LIVE -> EVICTING and re-check refCount. Returns true if the caller now owns the
-     * eviction; false otherwise (entry resurrected via a concurrent acquire — the state is rolled
-     * back to LIVE in that case).
-     */
+    /** Claims eviction, then rolls back if a reference or hardlink pins the entry. */
     public boolean tryEvict() {
       if (!STATE.compareAndSet(this, State.LIVE, State.EVICTING)) {
         return false;
@@ -3496,6 +3648,14 @@ public abstract class CASFileCache implements ContentAddressableStorage {
         // CAS rather than setVolatile so a future EVICTING -> X transition added elsewhere
         // surfaces as a failed checkState rather than silently overwriting state.
         // checkState (not assert) so the invariant holds in production where -ea is off.
+        checkState(
+            STATE.compareAndSet(this, State.EVICTING, State.LIVE),
+            "tryEvict rollback observed unexpected state for %s",
+            key);
+        return false;
+      }
+      // Recheck after publishing EVICTING to serialize against a new directory hardlink.
+      if (casDirectoryHardlinkCount() != 0) {
         checkState(
             STATE.compareAndSet(this, State.EVICTING, State.LIVE),
             "tryEvict rollback observed unexpected state for %s",
