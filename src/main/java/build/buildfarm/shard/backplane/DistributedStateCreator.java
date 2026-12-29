@@ -125,7 +125,8 @@ public class DistributedStateCreator {
               new TranslatedQueueDecorator<>(getQueueDecorator(), translator),
               getQueueHashes(jedis, getQueueName(queueConfig)),
               toMultimap(queueConfig.getPlatform().getPropertiesList()),
-              queueConfig.isAllowUnmatched());
+              queueConfig.isAllowUnmatched(),
+              new EnqueueMatcher(queueConfig)::mismatch);
       provisionedQueues.add(provisionedQueue);
     }
     // If there is no configuration for provisioned queues, we might consider that an error.
