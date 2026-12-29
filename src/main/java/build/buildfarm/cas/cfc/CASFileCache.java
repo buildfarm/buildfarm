@@ -182,6 +182,29 @@ public abstract class CASFileCache implements ContentAddressableStorage {
   private static final Counter readIOErrors =
       Counter.build().name("read_io_errors").help("Number of IO errors on read.").register();
 
+  // --- A/B comparable metrics (baseline + change) for the CAS concurrency project ---
+  // cas_charge_seconds: wall time of charge() (admit a write). On the baseline this includes the
+  // global-lock stop-the-world inline eviction; on this change branch eviction has moved to an
+  // async sharded evictor, so charge() now only delegates to casShards.charge() (which may apply
+  // backpressure). Keeping the timer here keeps the admit-latency series comparable across both.
+  private static final Histogram casChargeSeconds =
+      Histogram.build()
+          .name("cas_charge_seconds")
+          .buckets(0.0001, 0.001, 0.01, 0.1, 1, 5, 30, 60, 120)
+          .help("Wall time of CASFileCache.charge() to admit a write.")
+          .register();
+  // cas_lookups_total{result}: blob-presence lookups in findMissingBlobs by result. The hit rate
+  // (hit/(hit+miss)) proves sharding-by-digest did not hurt CAS dedup effectiveness.
+  private static final Counter casLookups =
+      Counter.build()
+          .name("cas_lookups_total")
+          .labelNames("result")
+          .help("CAS blob presence lookups in findMissingBlobs (result=hit present / miss absent).")
+          .register();
+  // Resolve the label children once: findMissingBlobs increments these per digest on a hot path.
+  private static final Counter.Child casLookupHit = casLookups.labels("hit");
+  private static final Counter.Child casLookupMiss = casLookups.labels("miss");
+
   @Getter private final Path root;
   protected final EntryPathStrategy entryPathStrategy;
   protected final long maxSizeInBytes;
@@ -813,9 +836,14 @@ public abstract class CASFileCache implements ContentAddressableStorage {
       if (digest.getSizeBytes() != 0
           && !containsLocal(DigestUtil.fromDigest(digest, digestFunction), result, found::add)) {
         builder.add(digest);
+        if (digest.getSizeBytes() > 0) {
+          casLookupMiss.inc();
+        }
       } else if (digest.getSizeBytes() == POPULATE_SIZE_FOR_HASH) {
         // may misbehave with delegate
         builder.add(result.build());
+      } else if (digest.getSizeBytes() > 0) {
+        casLookupHit.inc();
       }
     }
     if (state.shouldRecordAccess()) {
@@ -1836,7 +1864,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
                   casSizeMetric.set(size());
                   casEntryCountMetric.set(entryCount());
                   casUnreferencedEntryCountMetric.set(unreferencedEntryCount());
-                  MINUTES.sleep(5);
+                  SECONDS.sleep(15);
                 } catch (InterruptedException e) {
                   Thread.currentThread().interrupt();
                   break;
@@ -3094,13 +3122,18 @@ public abstract class CASFileCache implements ContentAddressableStorage {
   @SuppressWarnings({"ConstantConditions", "ResultOfMethodCallIgnored"})
   protected boolean charge(String key, long blobSizeInBytes, AtomicBoolean requiresDischarge)
       throws IOException, InterruptedException {
-    if (referenceIfExists(key)) {
-      return false;
+    Histogram.Timer chargeTimer = casChargeSeconds.startTimer();
+    try {
+      if (referenceIfExists(key)) {
+        return false;
+      }
+      long diskSize = estimateSizeOnDisk(blobSizeInBytes, blockSize, /* isHardlink= */ false);
+      casShards.charge(key, diskSize);
+      requiresDischarge.set(true);
+      return true;
+    } finally {
+      chargeTimer.observeDuration();
     }
-    long diskSize = estimateSizeOnDisk(blobSizeInBytes, blockSize, /* isHardlink= */ false);
-    casShards.charge(key, diskSize);
-    requiresDischarge.set(true);
-    return true;
   }
 
   private CancellableOutputStream putOrReferenceGuarded(
