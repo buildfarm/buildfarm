@@ -42,6 +42,7 @@ import com.google.common.collect.Iterables;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.grpc.Context;
 import io.grpc.Context.CancellableContext;
+import io.prometheus.client.Histogram;
 import java.io.IOException;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
@@ -124,6 +125,7 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
           if (digest.getSize() != 0) {
             try {
               Files.createLink(path, pathResult.path());
+              materializePathTotal.labels("hardlink_file").inc();
             } catch (IOException e) {
               return immediateFailedFuture(e);
             }
@@ -155,6 +157,7 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
                     "putDirectory(%s, %s) created", execPath, DigestUtil.toString(digest)));
           }
           Files.createSymbolicLink(execPath, path);
+          materializePathTotal.labels("symlink_dir").inc();
           return immediateFuture(pathResult);
         },
         fetchService);
@@ -468,58 +471,63 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
       @Nullable UserPrincipal owner,
       WorkerExecutedMetadata.Builder workerExecutedMetadata)
       throws IOException, InterruptedException {
-    OutputDirectory outputDirectory = createOutputDirectory(command);
-    Path execDir = root().resolve(operationName);
-
-    // output_paths should never be linked themselves, and their output path chain
-    // will terminate at their parent, making them appear valid for some selections
-    Set<String> ignorePaths = ImmutableSet.copyOf(command.getOutputPathsList());
-
-    Set<Path> linkedInputDirectories =
-        linkInputDirectories
-            ? ImmutableSet.copyOf(
-                Iterables.transform(
-                    linkedDirectories(
-                        directoriesIndex, DigestUtil.toDigest(inputRootDigest), ignorePaths),
-                    execDir::resolve))
-            : ImmutableSet.of(); // does this work on windows with / separators?
-    LinkExecFileVisitor visitor =
-        new LinkExecFileVisitor(
-            workerExecutedMetadata,
-            execDir,
-            linkedInputDirectories,
-            directoriesIndex,
-            outputDirectory);
-    // to avoid leaking memory, every CancellableContext must have a defined lifetime, after which
-    // is is guaranteed to be cancelled.
-    try (CancellableContext withCancellation = Context.current().withCancellation()) {
-      Context toRestore = withCancellation.attach();
-      try {
-        createInputRoot(
-            directoriesIndex, inputRootDigest, execDir, visitor, withCancellation::cancel);
-      } finally {
-        withCancellation.detach(toRestore);
-      }
-    }
-
-    rootInputDigestFunction.put(execDir, inputRootDigest.getDigestFunction());
-    rootInputFiles.put(execDir, visitor.inputFiles());
-    rootInputDirectories.put(execDir, visitor.inputDirectories());
-
-    log.log(Level.FINER, operationName + " stamping output directories");
-    boolean stamped = false;
+    Histogram.Timer materializeTimer = materializeExecRootSeconds.labels("regular").startTimer();
     try {
-      outputDirectory.stamp(execDir);
-      stamped = true;
-    } finally {
-      if (!stamped) {
-        destroyExecDir(execDir);
+      OutputDirectory outputDirectory = createOutputDirectory(command);
+      Path execDir = root().resolve(operationName);
+
+      // output_paths should never be linked themselves, and their output path chain
+      // will terminate at their parent, making them appear valid for some selections
+      Set<String> ignorePaths = ImmutableSet.copyOf(command.getOutputPathsList());
+
+      Set<Path> linkedInputDirectories =
+          linkInputDirectories
+              ? ImmutableSet.copyOf(
+                  Iterables.transform(
+                      linkedDirectories(
+                          directoriesIndex, DigestUtil.toDigest(inputRootDigest), ignorePaths),
+                      execDir::resolve))
+              : ImmutableSet.of(); // does this work on windows with / separators?
+      LinkExecFileVisitor visitor =
+          new LinkExecFileVisitor(
+              workerExecutedMetadata,
+              execDir,
+              linkedInputDirectories,
+              directoriesIndex,
+              outputDirectory);
+      // to avoid leaking memory, every CancellableContext must have a defined lifetime, after which
+      // is is guaranteed to be cancelled.
+      try (CancellableContext withCancellation = Context.current().withCancellation()) {
+        Context toRestore = withCancellation.attach();
+        try {
+          createInputRoot(
+              directoriesIndex, inputRootDigest, execDir, visitor, withCancellation::cancel);
+        } finally {
+          withCancellation.detach(toRestore);
+        }
       }
+
+      rootInputDigestFunction.put(execDir, inputRootDigest.getDigestFunction());
+      rootInputFiles.put(execDir, visitor.inputFiles());
+      rootInputDirectories.put(execDir, visitor.inputDirectories());
+
+      log.log(Level.FINER, operationName + " stamping output directories");
+      boolean stamped = false;
+      try {
+        outputDirectory.stamp(execDir);
+        stamped = true;
+      } finally {
+        if (!stamped) {
+          destroyExecDir(execDir);
+        }
+      }
+      if (owner != null) {
+        Directories.setAllOwner(execDir, owner);
+      }
+      return execDir;
+    } finally {
+      materializeTimer.observeDuration();
     }
-    if (owner != null) {
-      Directories.setAllOwner(execDir, owner);
-    }
-    return execDir;
   }
 
   @Override

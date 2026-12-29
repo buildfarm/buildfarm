@@ -54,6 +54,7 @@ import build.buildfarm.common.EmptyInputStreamFactory;
 import build.buildfarm.common.FailoverInputStreamFactory;
 import build.buildfarm.common.InputStreamFactory;
 import build.buildfarm.common.LoggingMain;
+import build.buildfarm.common.Size;
 import build.buildfarm.common.ZstdDecompressingOutputStream.FixedBufferPool;
 import build.buildfarm.common.ZstdDecompressingOutputStream.ZstdFixedBufferPool;
 import build.buildfarm.common.config.AC;
@@ -152,6 +153,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.UserPrincipal;
+import java.time.Clock;
 import java.util.ArrayDeque;
 import java.util.List;
 import java.util.Map;
@@ -161,6 +163,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -604,10 +607,17 @@ public final class Worker extends LoggingMain {
       @Nullable ContentAddressableStorage delegate,
       boolean delegateSkipLoad,
       InputStreamFactory externalInputStreamFactory) {
+    long maxSizeBytes = cas.getMaxSizeBytes();
+    long lowBytes = computeLowBytes(cas, maxSizeBytes);
+    // Convert operator-facing millis to nanos at the boundary; the EvictorShard API is nanos-based
+    // for precision and to align with System.nanoTime, but YAML operators reason in ms.
+    long wakeBudgetNanos = TimeUnit.MILLISECONDS.toNanos(cas.getEvictorWakeBudgetMillis());
+    long heartbeatNanos = TimeUnit.MILLISECONDS.toNanos(cas.getEvictorIdleHeartbeatMillis());
+    int shardCount = computeEvictorShards(cas, maxEntrySizeInBytes, maxSizeBytes);
     if (configs.getWorker().isLegacyDirectoryFileCache()) {
       return new LegacyDirectoryCFC(
           root,
-          cas.getMaxSizeBytes(),
+          maxSizeBytes,
           maxEntrySizeInBytes, // TODO make this a configurable value for each cas
           cas.getHexBucketLevels(),
           cas.isFileDirectoriesIndexInMemory(),
@@ -621,11 +631,16 @@ public final class Worker extends LoggingMain {
           onExpire,
           delegate,
           delegateSkipLoad,
-          externalInputStreamFactory);
+          externalInputStreamFactory,
+          lowBytes,
+          wakeBudgetNanos,
+          heartbeatNanos,
+          Clock.systemUTC(),
+          shardCount);
     }
     return new DirectoryEntryCFC(
         root,
-        cas.getMaxSizeBytes(),
+        maxSizeBytes,
         maxEntrySizeInBytes,
         cas.getHexBucketLevels(),
         expireService,
@@ -636,7 +651,87 @@ public final class Worker extends LoggingMain {
         onExpire,
         delegate,
         delegateSkipLoad,
-        externalInputStreamFactory);
+        externalInputStreamFactory,
+        lowBytes,
+        wakeBudgetNanos,
+        heartbeatNanos,
+        Clock.systemUTC(),
+        shardCount);
+  }
+
+  /**
+   * Resolve the evictor shard count: the operator-set {@code cas.evictorShards}, or — when that is
+   * the 0 sentinel — the role-aware auto-derive from vCPU. A combined-role worker (execution + cas)
+   * uses the exec formula because threads are the more brittle resource when doing both jobs. An
+   * explicit value above the vCPU count is honored but logged WARN, since more shards than cores
+   * yields diminishing eviction parallelism for the extra thread footprint. Both explicit and
+   * auto-derived values are clamped to a power of two that lets each shard hold the configured
+   * maximum entry size within the global cache cap, so a bad value never crashes the constructor.
+   */
+  static int computeEvictorShards(Cas cas, long maxEntrySizeInBytes, long maxSizeBytes) {
+    int vCpu = Runtime.getRuntime().availableProcessors();
+    int explicit = cas.getEvictorShards();
+    if (explicit > 0) {
+      if (explicit > vCpu) {
+        log.warning(
+            String.format(
+                "cas.evictorShards=%d exceeds available processors (%d); using it anyway",
+                explicit, vCpu));
+      }
+      // Clamp to a power of two within the entry-size bound so an operator typo can't crash the
+      // CASFileCache/CasShards constructor; defense-in-depth behind BuildfarmConfigs validation.
+      int maxByEntry = Size.maxShardCountForEntrySize(maxSizeBytes, maxEntrySizeInBytes);
+      int explicitClamped =
+          Math.max(1, Math.min(Integer.highestOneBit(explicit), Integer.highestOneBit(maxByEntry)));
+      if (explicitClamped != explicit) {
+        log.warning(
+            String.format(
+                "cas.evictorShards=%d is not a usable shard count (must be a power of two and let"
+                    + " each shard hold maxEntrySizeBytes=%d within maxSizeBytes=%d); using %d",
+                explicit, maxEntrySizeInBytes, maxSizeBytes, explicitClamped));
+      }
+      return explicitClamped;
+    }
+    boolean executionRole = configs.getWorker().getCapabilities().isExecution();
+    int derived = CASFileCache.deriveEvictorShardCount(vCpu, executionRole);
+    int maxByEntry = Size.maxShardCountForEntrySize(maxSizeBytes, maxEntrySizeInBytes);
+    int clamped = Math.min(derived, Integer.highestOneBit(maxByEntry));
+    if (clamped < derived) {
+      log.info(
+          String.format(
+              "auto-derived cas.evictorShards=%d clamped to %d so each shard can hold"
+                  + " maxEntrySizeBytes=%d within maxSizeBytes=%d",
+              derived, clamped, maxEntrySizeInBytes, maxSizeBytes));
+    }
+    return Math.max(1, clamped);
+  }
+
+  /**
+   * Translate the operator-facing {@code lowWatermarkPercent} into an absolute byte target the
+   * Evictor sweeps to. When the operator specifies {@code maxSizePercent} the percentages share a
+   * common base (filesystem total), so we can compute lowBytes proportionally from maxSizeBytes
+   * without re-querying the filesystem. When the operator used {@code maxSizeBytes} directly (so
+   * {@code maxSizePercent} is unset), we treat {@code lowWatermarkPercent} as a percent of the cap
+   * itself — the only meaningful interpretation without a filesystem reference point.
+   *
+   * <p>When {@code lowWatermarkPercent} is 0 (unset by the operator), the default is 80% of the cap
+   * in both modes. The fixed 80% is monotonic across {@code maxSizePercent} (lowBytes shrinks
+   * linearly with the cap, matching operator intuition) and avoids the divide-by-derived-percent
+   * collapse the earlier {@code (maxSizePercent - 10) / maxSizePercent} formula produced for {@code
+   * maxSizePercent <= 10}.
+   */
+  static long computeLowBytes(Cas cas, long maxSizeBytes) {
+    int lowWatermarkPercent = cas.getLowWatermarkPercent();
+    Integer configuredPercent = cas.getMaxSizePercent();
+    int maxSizePercent = configuredPercent != null ? configuredPercent : 0;
+    if (lowWatermarkPercent <= 0) {
+      // Auto-default: 80% of the cap, regardless of mode. Avoids the non-monotonic behavior
+      // (and divide-by-derivedPercent=0 collapse) the earlier "10 percent below" formula
+      // produced for small maxSizePercent values.
+      return maxSizeBytes * 80 / 100;
+    }
+    int base = maxSizePercent > 0 ? maxSizePercent : 100;
+    return maxSizeBytes * lowWatermarkPercent / base;
   }
 
   private ExecFileSystem createCFCExecFileSystem(

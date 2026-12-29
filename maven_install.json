@@ -89,11 +89,13 @@
     "org.apache.tomcat:annotations-api": 1366882333,
     "org.bouncycastle:bcprov-jdk15on": 108122733,
     "org.checkerframework:checker-qual": 1517557769,
+    "org.jctools:jctools-core-jdk11": 64431786,
     "org.jetbrains:annotations": 989775437,
     "org.jspecify:jspecify": 2105307712,
     "org.mockito:mockito-core": 2031228378,
     "org.openjdk.jmh:jmh-core": 983716932,
     "org.openjdk.jmh:jmh-generator-annprocess": -1162360421,
+    "org.openjdk.jol:jol-core": -1730228396,
     "org.projectlombok:lombok": 801552971,
     "org.slf4j:slf4j-simple": -917181919,
     "org.threeten:threetenbp": -801666435,
@@ -270,6 +272,8 @@
     "org.glassfish.jersey.inject:jersey-hk2": -425618236,
     "org.hamcrest:hamcrest-core": 866476646,
     "org.javassist:javassist": -521539343,
+    "org.jctools:jctools-core": -318042993,
+    "org.jctools:jctools-core-jdk11": 108884766,
     "org.jetbrains.kotlin:kotlin-stdlib": -1872291561,
     "org.jetbrains:annotations": -1020741701,
     "org.json:json": 366326894,
@@ -278,6 +282,7 @@
     "org.mockito:mockito-core": -76214985,
     "org.openjdk.jmh:jmh-core": 1935023029,
     "org.openjdk.jmh:jmh-generator-annprocess": -1569033546,
+    "org.openjdk.jol:jol-core": 380547236,
     "org.ow2.asm:asm": 544578843,
     "org.ow2.asm:asm-analysis": 2113619877,
     "org.ow2.asm:asm-commons": -836879693,
@@ -1285,6 +1290,18 @@
       },
       "version": "3.28.0-GA"
     },
+    "org.jctools:jctools-core": {
+      "shasums": {
+        "jar": "374fb4660436a70ba131e15ca7bab8423424c737898a894fb276841c94bdd962"
+      },
+      "version": "4.0.6"
+    },
+    "org.jctools:jctools-core-jdk11": {
+      "shasums": {
+        "jar": "daa0972bf12c8e2aaefd02069a6b47b1f2cf36f0f859f3a0d02223ebf3f10063"
+      },
+      "version": "4.0.6"
+    },
     "org.jetbrains.kotlin:kotlin-stdlib": {
       "shasums": {
         "jar": "263bdc679e1f62012db7b091796279b6d71cf36f4797a98ff1ace05835f201c8"
@@ -1332,6 +1349,12 @@
         "jar": "6a5604b5b804e0daca1145df1077609321687734a8b49387e49f10557c186c77"
       },
       "version": "1.37"
+    },
+    "org.openjdk.jol:jol-core": {
+      "shasums": {
+        "jar": "bd73d9ad265d8478ccde06130200877f3a4f0a6e2d44e7fb8cbb2e6f4104cbdc"
+      },
+      "version": "0.17"
     },
     "org.ow2.asm:asm": {
       "shasums": {
@@ -2039,6 +2062,9 @@
       "org.glassfish.hk2:hk2-locator",
       "org.glassfish.jersey.core:jersey-common",
       "org.javassist:javassist"
+    ],
+    "org.jctools:jctools-core-jdk11": [
+      "org.jctools:jctools-core"
     ],
     "org.jetbrains.kotlin:kotlin-stdlib": [
       "org.jetbrains:annotations"
@@ -4143,6 +4169,19 @@
       "javassist.util",
       "javassist.util.proxy"
     ],
+    "org.jctools:jctools-core": [
+      "org.jctools.counters",
+      "org.jctools.maps",
+      "org.jctools.queues",
+      "org.jctools.queues.atomic",
+      "org.jctools.queues.atomic.unpadded",
+      "org.jctools.queues.unpadded",
+      "org.jctools.util"
+    ],
+    "org.jctools:jctools-core-jdk11": [
+      "org.jctools.queues.varhandle",
+      "org.jctools.queues.varhandle.unpadded"
+    ],
     "org.jetbrains.kotlin:kotlin-stdlib": [
       "kotlin",
       "kotlin.annotation",
@@ -4298,6 +4337,15 @@
     "org.openjdk.jmh:jmh-generator-annprocess": [
       "org.openjdk.jmh.generators",
       "org.openjdk.jmh.generators.annotations"
+    ],
+    "org.openjdk.jol:jol-core": [
+      "org.openjdk.jol.datamodel",
+      "org.openjdk.jol.heap",
+      "org.openjdk.jol.info",
+      "org.openjdk.jol.layouters",
+      "org.openjdk.jol.util",
+      "org.openjdk.jol.vm",
+      "org.openjdk.jol.vm.sa"
     ],
     "org.ow2.asm:asm": [
       "org.objectweb.asm",
@@ -4607,6 +4655,8 @@
       "org.glassfish.jersey.inject:jersey-hk2",
       "org.hamcrest:hamcrest-core",
       "org.javassist:javassist",
+      "org.jctools:jctools-core",
+      "org.jctools:jctools-core-jdk11",
       "org.jetbrains.kotlin:kotlin-stdlib",
       "org.jetbrains:annotations",
       "org.json:json",
@@ -4615,6 +4665,7 @@
       "org.mockito:mockito-core",
       "org.openjdk.jmh:jmh-core",
       "org.openjdk.jmh:jmh-generator-annprocess",
+      "org.openjdk.jol:jol-core",
       "org.ow2.asm:asm",
       "org.ow2.asm:asm-analysis",
       "org.ow2.asm:asm-commons",
